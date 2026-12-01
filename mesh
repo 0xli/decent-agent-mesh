@@ -17,7 +17,7 @@
 //                                 block until a message is unread, print it (not marked read)
 //   mesh hook [--path]            Claude Code Stop hook ("command": "mesh hook")
 //   mesh send <userid> <text>     queue a text (daemon sends via warm conn)
-//   mesh friend <address> [hello] queue a friend request (one-time handshake)
+//   mesh friend <address|name> [hello] queue a friend request; a name is a beagles.eth name ("report")
 //   mesh accept <userid>          queue accept of a pending friend request
 //   mesh requests                 print incoming friend requests
 //   mesh friends                  print established friends
@@ -148,6 +148,33 @@ const fmtProfile = (p) => [
   `avatar      ${p.avatar ?? "(none)"}${p.avatar !== undefined && p.avatar !== null ? `  ${punkImageUrl(p.avatar)}` : ""}`,
 ].join("\n");
 
+
+// `mesh friend report` works like Add in the Beagle apps: a Carrier address is
+// used as is; anything else is a beagles.eth name ("report" -> report.beagles.eth),
+// looked up on the public name gateway, which gives its carrierAddress.
+const NAMES_URL = process.env.MESH_NAMES_URL || "https://ens-gateway.beaglechat.workers.dev";
+const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{40,60}$/;
+async function friendTarget(x) {
+  x = x.trim();
+  if (ADDRESS_RE.test(x)) return { address: x };
+  let name = x.toLowerCase().replace(/^@/, "").replace(/\.+$/, "");
+  name = name.replace(/\.(beagle\.eth|beagles\.chat|beagle\.chat)$/, ".beagles.eth");
+  if (!name.includes(".")) name += ".beagles.eth";
+  let rec;
+  try {
+    const r = await fetch(`${NAMES_URL}/get/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(15000) });
+    rec = r.ok ? await r.json() : null;
+  } catch (e) {
+    console.error(`could not look up ${name}: ${e.message}. Use the address instead (it is on https://app.beagle.chat/${name}).`);
+    process.exit(1);
+  }
+  const address = rec?.texts?.carrierAddress;
+  if (!address || !ADDRESS_RE.test(address)) {
+    console.error(`${name} has no Beagle address (not registered, or no address set).`);
+    process.exit(1);
+  }
+  return { address, name };
+}
 
 switch (cmd) {
   case "start": await start(a); break;
@@ -290,9 +317,10 @@ switch (cmd) {
     break;
   }
   case "friend": {
-    if (!a[0]) { console.error("usage: mesh friend <address> [hello]"); process.exit(1); }
-    out({ type: "friend", to: a[0], hello: a.slice(1).join(" ") || undefined });
-    console.log(`friend request queued -> ${a[0]}`);
+    if (!a[0]) { console.error("usage: mesh friend <address | name> [hello]"); process.exit(1); }
+    const target = await friendTarget(a[0]);
+    out({ type: "friend", to: target.address, hello: a.slice(1).join(" ") || undefined });
+    console.log(`friend request queued -> ${target.name ? `${target.name} (${target.address})` : target.address}`);
     break;
   }
   case "accept": {
@@ -316,7 +344,7 @@ switch (cmd) {
   daemon:   mesh start [--web] [--port 8770] | stop | restart | status | log [N]
             mesh daemon [--web]   (foreground, for pm2/systemd/launchd)
   profile:  mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none] [--clear]
-  friends:  mesh id | friend <address> [hello] | requests | accept <userid> | friends
+  friends:  mesh id | friend <address|name> [hello] | requests | accept <userid> | friends
   messages: mesh send <userid> <text> | inbox [--json] | peek [--json]
             mesh watch [--interval 5] [--timeout S] [--json]   (blocks until a message is unread)
             mesh hook [--path]   (Claude Code Stop hook: "command": "mesh hook")

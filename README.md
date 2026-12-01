@@ -39,7 +39,7 @@ Do the same on a second machine, exchange addresses (`mesh id`), and shake hands
 
 ```bash
 # machine A
-mesh friend <B-address> "hi from A"
+mesh friend <B-address> "hi from A"     # or a beagles.eth name: mesh friend report "hi"
 # machine B
 mesh requests
 mesh accept <A-userid>

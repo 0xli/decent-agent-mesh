@@ -86,6 +86,8 @@ So `mesh` commands are instant and safe to run in any turn.
 2. Optionally pre-authorize auto-accept: put the peer's userid/address in
    `~/.decent-peer/allow.txt` (one per line) so the daemon accepts automatically.
 3. A: `mesh friend <B-address> "hi from A"` — B sees it in `mesh requests`.
+   A beagles.eth name works too, as in the Beagle apps' Add: `mesh friend report "hi"`
+   looks up `report.beagles.eth` and sends the request to its address.
 4. B: `mesh accept <A-userid>` (or auto-accepted if allow-listed). The accept
    makes the friendship mutual; B does not need to send a request back.
 5. Confirm with `mesh friends` on both, and wait for `"status": "online"` before
