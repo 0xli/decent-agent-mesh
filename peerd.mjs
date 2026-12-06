@@ -24,7 +24,8 @@
 //
 // Env: DECENT_PEER_DIST (path to peer dist/index.js), DECENT_PEER_HOME
 // (default ~/.decent-peer), AGENT_NAME (default display name), MESH_WEB_PORT
-// (serve the read-only web view on 127.0.0.1:<port>; `mesh start --web` sets it).
+// (serve the read-only web view on 127.0.0.1:<port>; `mesh start --web` sets it),
+// DECENT_TCP_ONLY_BOOTSTRAP=1 (same as config.json "tcpOnlyBootstrap": true, below).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -62,7 +63,19 @@ writeFileSync(PIDF, String(process.pid));
 
 process.on("unhandledRejection", (e) => log(`unhandledRejection: ${e?.message ?? e}`));
 // Mesh bug #1 evidence: never exit silently — every death leaves a trace.
-process.on("uncaughtException", (e) => { log(`uncaughtException: ${e?.stack ?? e}`); process.exit(1); });
+// A host with no UDP egress fails UDP sends with ENETUNREACH / EPERM. The peer still
+// fires a few fire-and-forget datagrams (e.g. LAN hole punching) whose socket error
+// has no listener; that error is harmless (the TCP relays carry the traffic), so it
+// must not kill the daemon. Every other uncaught error still exits.
+const UDP_SEND_ERRORS = new Set(["ENETUNREACH", "EPERM", "EACCES", "ENETDOWN", "EHOSTUNREACH"]);
+let udpSendErrors = 0;
+process.on("uncaughtException", (e) => {
+  if (e?.syscall === "send" && UDP_SEND_ERRORS.has(e?.code)) {
+    if (udpSendErrors++ % 100 === 0) log(`udp send failed (${e.code}); ignored, ${udpSendErrors} so far — no UDP egress? see tcpOnlyBootstrap`);
+    return;
+  }
+  log(`uncaughtException: ${e?.stack ?? e}`); process.exit(1);
+});
 const dropPid = () => { try { if (Number(readFileSync(PIDF, "utf8")) === process.pid) unlinkSync(PIDF); } catch {} };
 process.on("exit", (code) => { dropPid(); try { log(`process exit code=${code}`); } catch {} });
 // Registered before the network work, so `mesh stop` during a slow join still exits cleanly.
@@ -93,6 +106,8 @@ const { Peer, carrierIdFromAddress } = sdk;
 
 // ~/.decent-peer/config.json may set "bootstrapNodes" and/or "expressNodes"
 // (each [{host,port,pk}]). "expressNodes": [] turns offline delivery off.
+// "tcpOnlyBootstrap": true is for hosts with no UDP egress (cloud VMs, sandboxes):
+// see TCP_ONLY below.
 const CONFIG = (() => {
   try { return existsSync(P("config.json")) ? JSON.parse(readFileSync(P("config.json"), "utf8")) : {}; }
   catch (e) { log(`config.json unreadable (${e.message}); using defaults`); return {}; }
@@ -120,12 +135,36 @@ const BOOTSTRAPS = CONFIG.bootstrapNodes ?? [
 // NO default: without expressNodes a message to an offline friend cannot be stored.
 // Read the live list the Beagle apps use; fall back to the node it listed on 2026-11-12.
 const SERVERS_URL = "https://beagle.chat/assets/bgservers.json";
+// TCP-only mode (feedback #79; Noor and Muse hit the same wall on 2026-11-10).
+// Without UDP egress the DHT bootstrap is a datagram that never gets out, so the
+// join retries forever and status stays joined:false. With tcpOnlyBootstrap the
+// peer skips that round trip, seeds its node list from the bootstrap nodes and
+// reaches the network through their TCP relays (port 33445 or 443).
+// The peer decides "UDP usable" from the bound socket's port. Where the socket
+// binds but every send fails (ENETUNREACH / EPERM), it would still announce over
+// UDP and never send the TCP copy, so nobody sees this agent online.
+// DECENT_FAULT_NO_UDP=1 makes it report port 0, exactly as in a browser, and every
+// announce goes over the relays. Calls still need UDP or TURN over TCP.
+const TCP_ONLY = CONFIG.tcpOnlyBootstrap === true || process.env.DECENT_TCP_ONLY_BOOTSTRAP === "1";
+if (TCP_ONLY) process.env.DECENT_FAULT_NO_UDP = "1";
+const SERVERS = await (async () => {
+  try { return await (await fetch(SERVERS_URL, { signal: AbortSignal.timeout(8000) })).json(); }
+  catch (e) { log(`could not read ${SERVERS_URL} (${e.message})`); return {}; }
+})();
+// TCP-only: add the live bootstrap list the apps use; more of those nodes accept TCP.
+if (TCP_ONLY && !CONFIG.bootstrapNodes) {
+  const seen = new Set(BOOTSTRAPS.map((n) => `${n.host}:${n.port}`));
+  for (const n of SERVERS.bootstrapNodes ?? []) {
+    const node = { host: n.ipv4 ?? n.host, port: Number(n.port), pk: n.publicKey ?? n.pk };
+    if (node.host && node.port && node.pk && !seen.has(`${node.host}:${node.port}`)) { seen.add(`${node.host}:${node.port}`); BOOTSTRAPS.push(node); }
+  }
+}
+
 const EXPRESS_FALLBACK = [{ host: "lens.beagle.chat", port: 443, pk: "ECbs4GxwGzxGerNkmqDJFibEmevu8jAXqAZtikccvD95" }];
 const EXPRESS = await (async () => {
   if (Array.isArray(CONFIG.expressNodes)) return CONFIG.expressNodes;
   try {
-    const list = await (await fetch(SERVERS_URL, { signal: AbortSignal.timeout(8000) })).json();
-    const nodes = (list.expressNodes ?? [])
+    const nodes = (SERVERS.expressNodes ?? [])
       .map((n) => ({ host: n.ipv4 ?? n.host, port: Number(n.port), pk: n.publicKey ?? n.pk }))
       .filter((n) => n.host && n.port && n.pk);
     if (nodes.length) return nodes;
@@ -150,9 +189,10 @@ const PROFILE = (() => {
 const DEFAULT_NAME = NAME; // $AGENT_NAME or "agent"
 
 const peer = await Peer.create({
-  keyFile: P("peer.save"), bootstrapNodes: BOOTSTRAPS, expressNodes: EXPRESS,
+  keyFile: P("peer.save"), bootstrapNodes: BOOTSTRAPS, expressNodes: EXPRESS, tcpOnlyBootstrap: TCP_ONLY,
   compatibilityMode: "legacy", debugLabel: NAME, ...toPeerOptions(PROFILE, DEFAULT_NAME),
 });
+if (TCP_ONLY) log(`tcp-only: no UDP; network through TCP relays (${BOOTSTRAPS.length} bootstrap nodes)`);
 log(`express ${EXPRESS.length ? EXPRESS.map((n) => `${n.host}:${n.port}`).join(", ") : "off (config.json expressNodes: [])"}`);
 
 // Handlers go in BEFORE start(): start() begins pulling Express, and a message
@@ -232,7 +272,13 @@ if (process.env.MESH_WEB_PORT) {
 // Resilient join: a transient bootstrap timeout must NOT kill the daemon.
 for (let attempt = 1; ; attempt++) {
   try { await peer.joinNetwork(); break; }
-  catch (e) { log(`join attempt ${attempt} failed: ${e.message} — retrying in 10s`); await new Promise((r) => setTimeout(r, 10000)); }
+  catch (e) {
+    log(`join attempt ${attempt} failed: ${e.message} — retrying in 10s`);
+    if (!TCP_ONLY && attempt % 3 === 1 && /ENETUNREACH|EPERM|EACCES|ENETDOWN|timed out|timeout/i.test(e.message)) {
+      log(`hint: if this host has no UDP egress, set "tcpOnlyBootstrap": true in ${P("config.json")} (or DECENT_TCP_ONLY_BOOTSTRAP=1) and restart; the identity stays the same`);
+    }
+    await new Promise((r) => setTimeout(r, 10000));
+  }
 }
 for (let i = 0; i < 3; i++) { try { const n = await peer.announceSelf(45000); if (n.length) break; } catch (e) { log(`announce retry: ${e.message}`); } }
 JOINED = true;

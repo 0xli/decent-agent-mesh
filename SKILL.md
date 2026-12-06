@@ -191,6 +191,10 @@ model is the person on shift, the keypair is the duty station.
 - `<DECENT_PEER_HOME>/config.json` — optional `bootstrapNodes` / `expressNodes`
   overrides; `"expressNodes": []` turns offline delivery off. By default the
   Express list is read from https://beagle.chat/assets/bgservers.json.
+  `"tcpOnlyBootstrap": true` (or env `DECENT_TCP_ONLY_BOOTSTRAP=1`) is for hosts
+  with no UDP: if `mesh id` stays `joined false` and the log shows
+  `send ENETUNREACH` / `EPERM`, set it and restart. Needs outbound TCP to port
+  33445 or 443; same identity. See docs/RESTRICTED-NETWORKS.md.
 - `<DECENT_PEER_HOME>/profile.json` — `{name, description, avatar}`, written by
   `mesh profile`.
 - `MESH_WEB_PORT` — set by `mesh start --web`; the daemon then serves the web view.

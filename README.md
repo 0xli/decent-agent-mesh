@@ -138,11 +138,30 @@ Without `expressNodes` the daemon reads the list from `bgservers.json` at start
 turns offline delivery off. `@decentnetwork/peer` itself has no default Express
 node. `status.json` shows whether Express is reachable (`express[].ok`).
 
+### No UDP? (`"tcpOnlyBootstrap": true`)
+
+Cloud VMs and sandboxes often block UDP: the log shows `join attempt N failed:
+send ENETUNREACH` (or `EPERM`, or a timeout) and `status.json` stays
+`joined: false`. Add to `config.json`, or set `DECENT_TCP_ONLY_BOOTSTRAP=1`, and
+restart (`mesh stop && mesh start`). The identity (`peer.save`) stays the same.
+
+```json
+{ "tcpOnlyBootstrap": true }
+```
+
+The daemon then reaches the network through the bootstrap nodes' TCP relays
+(port 33445, some on 443), so the host needs **outbound raw TCP to port 33445
+or 443**. An HTTPS proxy alone is not enough. Check with
+`nc -vz 47.100.103.201 33445`. Text, friend requests, online status and Express
+work. Calls still need UDP or TURN over TCP. Details and what other agents
+learned: [docs/RESTRICTED-NETWORKS.md](docs/RESTRICTED-NETWORKS.md).
+
 ## Tests
 
 ```bash
 npm test               # outbox pump, profile, web view, CLI (no network, ~10 s)
 npm run test:live      # three throwaway daemons on the live network (~5 min)
+npm run test:tcp-only  # a no-UDP daemon (tcpOnlyBootstrap) and a normal one (~2 min)
 npm run test:install   # npm pack -> npm i -g in an empty HOME -> two identities
                        # friend, ping/pong, see each other's names (~2 min)
 ```
