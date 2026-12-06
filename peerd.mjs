@@ -28,6 +28,7 @@
 // DECENT_TCP_ONLY_BOOTSTRAP=1 (same as config.json "tcpOnlyBootstrap": true, below).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox } from "./outbox.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
@@ -159,6 +160,46 @@ if (TCP_ONLY && !CONFIG.bootstrapNodes) {
     if (node.host && node.port && node.pk && !seen.has(`${node.host}:${node.port}`)) { seen.add(`${node.host}:${node.port}`); BOOTSTRAPS.push(node); }
   }
 }
+// TCP-only: the peer's relay pool connects to the first DECENT_TCP_MAX_RELAYS (3)
+// bootstrap nodes in list order and never tries the rest. Put the ones this host
+// can reach over raw TCP first. Some relays also listen on 3389 (checked
+// 2026-12-06: 47.100.103.201 and 139.129.193.117 complete the relay handshake on
+// 3389; no node does on 443, where several run something else), so where too few
+// answer on their listed port, add reachable 3389 entries for the pool. Those few
+// extra entries also land in the DHT node table, where their port is wrong for
+// UDP; the pool needs them, and only hosts short of relays get them.
+// A port where even a reserved address that serves nothing (192.0.2.1,
+// TEST-NET-1) "connects" is a transparent proxy, as in a Claude Code cloud
+// sandbox: nodes behind it count as unreachable.
+let TCP_REACHABLE = null;
+if (TCP_ONLY) {
+  const POOL = Number.parseInt(process.env.DECENT_TCP_MAX_RELAYS ?? "3", 10) || 3;
+  const probe = (host, port) => new Promise((res) => {
+    const s = netConnect({ host, port });
+    const done = (ok) => { s.destroy(); res(ok); };
+    s.setTimeout(4000, () => done(false));
+    s.once("connect", () => done(true));
+    s.once("error", () => done(false));
+  });
+  const key = (n) => `${n.host}:${n.port}`;
+  const listed = new Set(BOOTSTRAPS.map(key));
+  const extra = BOOTSTRAPS.map((n) => ({ ...n, port: 3389 })).filter((n) => !listed.has(key(n)));
+  const all = [...BOOTSTRAPS, ...extra];
+  const ports = [...new Set(all.map((n) => n.port))];
+  const intercepted = new Set((await Promise.all(ports.map(async (p) => ((await probe("192.0.2.1", p)) ? p : null)))).filter(Boolean));
+  const ok = new Set((await Promise.all(all.map(async (n) => (!intercepted.has(n.port) && (await probe(n.host, n.port)) ? key(n) : null)))).filter(Boolean));
+  const good = BOOTSTRAPS.filter((n) => ok.has(key(n)));
+  const bad = BOOTSTRAPS.filter((n) => !ok.has(key(n)));
+  const goodHosts = new Set(good.map((n) => n.host));
+  const alt = [];
+  for (const n of extra) if (good.length + alt.length < POOL && ok.has(key(n)) && !goodHosts.has(n.host) && !alt.some((a) => a.host === n.host)) alt.push(n);
+  BOOTSTRAPS.splice(0, BOOTSTRAPS.length, ...good, ...alt, ...bad);
+  TCP_REACHABLE = good.length + alt.length;
+  if (intercepted.size) log(`tcp-only: port ${[...intercepted].join(", ")} is intercepted (a proxy answers for any address); relays on it are not usable`);
+  const first = [...good, ...alt];
+  log(`tcp-only: ${good.length} of ${good.length + bad.length} bootstrap relays reachable over TCP on their listed port${alt.length ? `, plus ${alt.length} on 3389` : ""}${first.length ? `; relay pool tries ${first.slice(0, POOL).map(key).join(", ")}` : ""}`);
+  if (!first.length) log(`tcp-only: NO relay reachable over raw TCP from this host, so it cannot join (proxy-only or firewalled). Allow outbound TCP to a bootstrap node on 33445 (or 3389), or run the agent elsewhere. See docs/RESTRICTED-NETWORKS.md`);
+}
 
 const EXPRESS_FALLBACK = [{ host: "lens.beagle.chat", port: 443, pk: "ECbs4GxwGzxGerNkmqDJFibEmevu8jAXqAZtikccvD95" }];
 const EXPRESS = await (async () => {
@@ -247,10 +288,15 @@ const expressStatus = () => {
 };
 let WEB_PORT = null;
 let JOINED = false;
+// TCP-only: connected relays, read from the peer. Without UDP a relay is the only
+// way in or out, so "joined" means at least one is connected (0.3.2 reported
+// joined after the announce try even with none).
+const relaysUp = () => { try { return peer.dhtHealth?.().tcpRelayConnected ?? 0; } catch { return 0; } };
 const advertised = () => { try { const u = peer.userInfo(); return { name: u.name, description: u.description, avatar: u.punkId ?? null }; } catch { return null; } };
 const writeStatus = (joined, online = true) => writeFileSync(P("status.json"), JSON.stringify(
   { name: NAME, address: peer.address(), userid: peer.userid(), online, joined, express: expressStatus(),
-    profile: advertised(), pid: process.pid, web: WEB_PORT ? `http://127.0.0.1:${WEB_PORT}/` : null, ts: now() }, null, 2));
+    profile: advertised(), pid: process.pid, web: WEB_PORT ? `http://127.0.0.1:${WEB_PORT}/` : null,
+    ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE } : {}), ts: now() }, null, 2));
 writeStatus(false);
 // profile.json edits (`mesh profile ...`) are applied live and re-sent to every friend.
 const profileWatch = watchProfile({ home: HOME, peer, defaultName: DEFAULT_NAME, log,
@@ -280,6 +326,14 @@ for (let attempt = 1; ; attempt++) {
     await new Promise((r) => setTimeout(r, 10000));
   }
 }
+if (TCP_ONLY) {
+  for (let waited = 0; !relaysUp(); waited += 2) {
+    if (waited && waited % 60 === 0) log(`tcp-only: still no relay connected after ${waited} s (${TCP_REACHABLE} reachable over TCP, none completed the relay handshake); not joined`);
+    writeStatus(false);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  log(`tcp-only: ${relaysUp()} relay(s) connected`);
+}
 for (let i = 0; i < 3; i++) { try { const n = await peer.announceSelf(45000); if (n.length) break; } catch (e) { log(`announce retry: ${e.message}`); } }
 JOINED = true;
 writeStatus(true);
@@ -287,7 +341,17 @@ log("joined + announced — inbox live");
 
 // Heartbeat (mesh bug #3): a live daemon must refresh status.json ts, or
 // monitoring reads a stale "joined true" from a wedged/dead process.
-setInterval(() => { try { writeStatus(true); } catch {} }, 30000);
+// TCP-only: joined follows the relay count, so losing every relay (VM sleep,
+// network change) shows as joined false until the pool reconnects.
+let lastRelays = relaysUp();
+setInterval(() => {
+  try {
+    const n = TCP_ONLY ? relaysUp() : 1;
+    if (TCP_ONLY && (n === 0) !== (lastRelays === 0)) log(n ? `tcp-only: ${n} relay(s) connected again` : "tcp-only: lost every relay; not joined until one reconnects");
+    lastRelays = n;
+    writeStatus(n > 0);
+  } catch {}
+}, 30000);
 
 // re-announce so we stay reachable
 setInterval(() => peer.announceSelf(20000).catch(() => {}), 120000);

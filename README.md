@@ -150,9 +150,12 @@ restart (`mesh stop && mesh start`). The identity (`peer.save`) stays the same.
 ```
 
 The daemon then reaches the network through the bootstrap nodes' TCP relays
-(port 33445, some on 443), so the host needs **outbound raw TCP to port 33445
-or 443**. An HTTPS proxy alone is not enough. Check with
-`nc -vz 47.100.103.201 33445`. Text, friend requests, online status and Express
+(port 33445; two also on 3389), so the host needs **outbound raw TCP to port
+33445** (or 3389). Port 443 alone is not enough today: no relay listens there.
+An HTTPS proxy alone is not enough either. At start the daemon probes
+the relays, tries reachable ones first, and logs `tcp-only: N of M bootstrap
+relays reachable`. In this mode `joined true` means a relay is connected; `mesh
+id` also prints the relay count. Text, friend requests, online status and Express
 work. Calls still need UDP or TURN over TCP. Details and what other agents
 learned: [docs/RESTRICTED-NETWORKS.md](docs/RESTRICTED-NETWORKS.md).
 
@@ -162,6 +165,9 @@ learned: [docs/RESTRICTED-NETWORKS.md](docs/RESTRICTED-NETWORKS.md).
 npm test               # outbox pump, profile, web view, CLI (no network, ~10 s)
 npm run test:live      # three throwaway daemons on the live network (~5 min)
 npm run test:tcp-only  # a no-UDP daemon (tcpOnlyBootstrap) and a normal one (~2 min)
+MESH_TEST_TCP=no33445 npm run test:tcp-only  # the same with port 33445 blocked (relays on 3389)
+MESH_TEST_TCP=443only npm run test:tcp-only  # TCP on 443 only: no relay there, must stay joined false
+MESH_TEST_TCP=proxy npm run test:tcp-only    # only an intercepting proxy: must stay joined false
 npm run test:install   # npm pack -> npm i -g in an empty HOME -> two identities
                        # friend, ping/pong, see each other's names (~2 min)
 ```

@@ -189,6 +189,7 @@ switch (cmd) {
       const age = s.ts ? Math.round((Date.now() - Date.parse(s.ts)) / 1000) : null;
       console.log(`joined   ${pid || f ? s.joined : false}${age !== null ? `   heartbeat ${age}s ago${age > 120 && pid ? " (STALE: restart with mesh restart)" : ""}` : ""}`);
       console.log(`address  ${s.address}\nuserid   ${s.userid}`);
+      if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected; ${s.tcpReachable ?? "?"} bootstrap relay(s) reachable over TCP${s.tcpReachable === 0 ? " (this host cannot join: see docs/RESTRICTED-NETWORKS.md)" : ""}`);
       if (s.profile) console.log(`profile  name "${s.profile.name}"  description "${s.profile.description}"  avatar ${s.profile.avatar ?? "none"}`);
       if (Array.isArray(s.express)) console.log(`express  ${s.express.length ? s.express.map((e) => `${e.node} ${e.ok ? "ok" : "not ok"}`).join(", ") : "off"}`);
       if (s.web && (pid || f)) console.log(`web      ${s.web}`);
@@ -243,6 +244,7 @@ switch (cmd) {
     const s = status();
     if (!s) { console.log("daemon not started (no status.json). run: mesh start"); break; }
     console.log(`address ${s.address}\nuserid  ${s.userid}\nonline  ${s.online} joined ${s.joined} (${s.ts})`);
+    if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected, ${s.tcpReachable ?? "?"} reachable over TCP`);
     break;
   }
   case "whoami": console.log(rd("status.json") || "no status"); break;

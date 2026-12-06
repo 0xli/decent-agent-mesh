@@ -10,6 +10,13 @@
 //     TCP relays, not the Express mailbox),
 //   - a message each way is ACKed live ("acked" in sent.jsonl).
 // A control run without tcpOnlyBootstrap must stay joined:false (CONTROL=1).
+// MESH_TEST_TCP=no33445: every TCP port but 33445; must join through the relays
+//   that also listen on 3389 and deliver both ways. A live ACK is not required:
+//   on 2026-12-06 the cloud->home message went by Express ("offline").
+// MESH_TEST_TCP=443only: TCP on 443 only. No relay listens on 443 today, so cloud
+//   must stay joined:false (0.3.2 said joined:true here).
+// MESH_TEST_TCP=proxy: cloud gets only an intercepting proxy on 443/80 (like a
+// Claude Code cloud sandbox); it must say no relay is reachable and stay joined:false.
 // Fresh identities in the scratch dir only; every daemon it starts is stopped.
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
@@ -20,6 +27,7 @@ import { fileURLToPath } from "node:url";
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = resolve(process.argv[2] ?? mkdtempSync(join(tmpdir(), "mesh-tcponly-")));
 const RUN = Date.now().toString(36);
+const TCP_MODE = process.env.MESH_TEST_TCP ?? "";
 const t0 = Date.now();
 const say = (m) => console.log(`[+${((Date.now() - t0) / 1000).toFixed(1)}s] ${m}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -45,13 +53,16 @@ for (const a of Object.values(agents)) {
 const procs = new Set();
 function startDaemon(a) {
   const out = openSync(a.f("peerd.log"), "a");
-  const args = a.noUdp ? ["--import", join(REPO, "test/no-udp.mjs"), join(REPO, "peerd.mjs")] : [join(REPO, "peerd.mjs")];
+  const args = a.noUdp
+    ? ["--import", join(REPO, "test/no-udp.mjs"), ...(TCP_MODE ? ["--import", join(REPO, "test/tcp-ports.mjs")] : []), join(REPO, "peerd.mjs")]
+    : [join(REPO, "peerd.mjs")];
   const env = { ...process.env, DECENT_PEER_HOME: a.home, AGENT_NAME: a.name, DECENT_EXPRESS_PUSH_REGISTER: "0" };
   delete env.DECENT_TCP_ONLY_BOOTSTRAP; delete env.DECENT_FAULT_NO_UDP;
+  if (!a.noUdp) delete env.MESH_TEST_TCP;
   const p = spawn(process.execPath, args, { cwd: REPO, stdio: ["ignore", out, out], env });
   a.proc = p; a.startedAt = Date.now(); procs.add(p);
   p.on("exit", () => procs.delete(p));
-  say(`${a.name}: daemon started (pid ${p.pid}${a.noUdp ? ", UDP blocked" : ""}${a.config.tcpOnlyBootstrap ? ", tcpOnlyBootstrap" : ""})`);
+  say(`${a.name}: daemon started (pid ${p.pid}${a.noUdp ? ", UDP blocked" : ""}${a.noUdp && TCP_MODE ? `, TCP ${TCP_MODE}` : ""}${a.config.tcpOnlyBootstrap ? ", tcpOnlyBootstrap" : ""})`);
 }
 async function stopAll() {
   await Promise.all(Object.values(agents).map(async (a) => {
@@ -81,11 +92,23 @@ async function main() {
     say(`control: cloud still joined:false after 60 s; ENETUNREACH in log: ${/ENETUNREACH/.test(log)}; hint shown: ${/tcpOnlyBootstrap/.test(log)}`);
     return;
   }
+  if (TCP_MODE === "proxy" || TCP_MODE === "443only") {
+    await sleep(70_000);
+    const s = status(cloud);
+    const log = read(cloud.f("peerd.log"));
+    if (s?.joined) throw new Error(`${TCP_MODE}: cloud reports joined:true with no relay connected (the 0.3.2 false positive)`);
+    if (TCP_MODE === "proxy" && !/NO relay reachable/.test(log)) throw new Error("proxy: no 'NO relay reachable' line in the log");
+    if (TCP_MODE === "443only" && !/NO relay reachable|still no relay connected/.test(log)) throw new Error("443only: the log does not say that no relay is reachable or connected");
+    say(`${TCP_MODE}: cloud joined:false after 70 s, tcpRelays ${s?.tcpRelays}, tcpReachable ${s?.tcpReachable}; intercept detected: ${/is intercepted/.test(log)}`);
+    say("PASS");
+    return;
+  }
 
   for (const a of [cloud, home]) {
     const s = await until(`${a.name} to join`, () => joined(a), 240_000);
     a.userid = s.userid; a.address = s.address;
-    say(`${a.name}: joined in ${((Date.now() - a.startedAt) / 1000).toFixed(0)} s, userid ${a.userid}`);
+    say(`${a.name}: joined in ${((Date.now() - a.startedAt) / 1000).toFixed(0)} s, userid ${a.userid}${s.tcpOnly ? `, ${s.tcpRelays} relay(s) connected, ${s.tcpReachable} reachable` : ""}`);
+    if (s.tcpOnly && !(s.tcpRelays > 0)) throw new Error(`${a.name} reports joined with 0 relays connected`);
   }
   writeFileSync(home.f("allow.txt"), cloud.userid + "\n");
   writeFileSync(cloud.f("allow.txt"), home.userid + "\n");
@@ -102,10 +125,12 @@ async function main() {
     await until(`${to.name} to receive "${text}"`, () => jsonl(to.f("inbox.jsonl")).some((m) => m.text === text), 120_000);
     const r = await until(`${from.name}'s receipt`, () => jsonl(from.f("sent.jsonl")).find((x) => x.to === to.userid && x.type === "send"), 60_000);
     say(`${from.name} -> ${to.name}: received, delivery "${r.delivery}"`);
-    if (r.delivery !== "acked") throw new Error(`expected a live ACK, got "${r.delivery}"`);
+    const okDelivery = TCP_MODE === "no33445" ? ["acked", "offline"] : ["acked"];
+    if (!okDelivery.includes(r.delivery)) throw new Error(`expected ${okDelivery.join(" or ")}, got "${r.delivery}"`);
   }
   const udpSends = (read(cloud.f("peerd.log")).match(/ENETUNREACH/g) ?? []).length;
   say(`cloud log ENETUNREACH lines: ${udpSends}`);
+  say(`cloud relay lines: ${read(cloud.f("peerd.log")).split("\n").filter((l) => /tcp-only/.test(l)).map((l) => l.replace(/^\S+\s+/, "")).join(" | ")}`);
   say("PASS");
 }
 

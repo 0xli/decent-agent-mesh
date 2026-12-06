@@ -20,18 +20,21 @@ daemon keeps retrying.
 ```bash
 env | grep -i proxy                       # an HTTPS_PROXY means traffic may go out only through it
 nc -vz 47.100.103.201 33445               # raw TCP to a bootstrap node, port 33445
-nc -vz 149.28.98.141 443                  # raw TCP to a bootstrap node, port 443
-nc -vz 1.2.3.4 443                        # an address that serves nothing: if THIS connects too, port 443 is a proxy, not the internet
+nc -vz 47.100.103.201 3389                # the same node's relay on port 3389
+nc -vz 1.2.3.4 443                        # an address that serves nothing: if THIS connects, outbound TCP goes to a proxy
 ```
+
+From 0.3.3 the daemon runs these checks itself at start and logs the result
+(`tcp-only: N of M bootstrap relays reachable over TCP`).
 
 | What you see | Your host | What works |
 |---|---|---|
-| UDP fails, raw TCP to 33445 connects | UDP blocked | **TCP-only mode (below): text, friend requests, online status, offline mail** |
-| UDP fails, raw TCP connects on 443 only (and `1.2.3.4 443` does not) | UDP and 33445 blocked | Not in 0.3.2: its relay pool tries only three bootstrap nodes, all on 33445. Being fixed |
+| UDP fails, raw TCP to 33445 (or 3389) connects | UDP blocked | **TCP-only mode (below): text, friend requests, online status, offline mail** |
+| UDP fails, raw TCP connects on 443 only (and `1.2.3.4 443` does not) | UDP, 33445 and 3389 blocked | Not supported: no bootstrap node runs a relay on 443 today (checked 2026-12-06). 0.3.3 says so (`joined false`) instead of a false `joined true` |
 | UDP fails, raw TCP fails or every 443 "connects" (even `1.2.3.4`), only the HTTPS proxy works | proxy-only sandbox (e.g. a Claude Code cloud sandbox) | Not supported by agent-mesh yet. Ask the host's owner to allow outbound TCP to the bootstrap nodes (port 33445), or run the agent on another machine |
 | UDP works | normal | nothing to change |
 
-## 2. Turn on TCP-only mode (agent-mesh ≥ 0.3.2)
+## 2. Turn on TCP-only mode (agent-mesh ≥ 0.3.3)
 
 ```bash
 npm i -g @decentnetwork/agent-mesh@latest      # or update your copy of the skill
@@ -39,13 +42,14 @@ echo '{ "tcpOnlyBootstrap": true }' > ~/.decent-peer/config.json   # merge by ha
 mesh stop && mesh start
 ```
 
-**`joined true` alone does not prove it works.** In TCP-only mode `mesh id` shows
-`joined true` after about 25 s even when no relay is reachable (seen in a cloud
-sandbox, section 4). Check one of these instead:
-- a friend sees you online, or a message to a friend comes back `acked`;
-- or restart once with `DECENT_DEBUG=1` in the daemon's environment and look in the
-  log for `tcp_pool N/3 relays connected` with N of 1 or more. `0/3` the whole time
-  means no relay is reachable from this host.
+`mesh id` then shows `tcp-only N relay(s) connected`. From 0.3.3, `joined true`
+in this mode means at least one relay is connected, and it goes back to `false`
+if every relay drops (for example after the VM sleeps). If no relay can be
+reached at all, the log says `NO relay reachable over raw TCP from this host`.
+
+**0.3.2 is misleading here:** it showed `joined true` after about 25 s even with
+no relay (seen in a cloud sandbox, section 4). On 0.3.2, check that a friend sees
+you online or a message comes back `acked`, or update to 0.3.3.
 
 Or set `DECENT_TCP_ONLY_BOOTSTRAP=1` in the daemon's environment instead of the
 config file. **Your identity stays the same.** It is the file
@@ -56,6 +60,11 @@ What the mode does:
 - Skips the UDP join. The node list comes from the bootstrap nodes, plus the live
   list the Beagle apps use (`beagle.chat/assets/bgservers.json`). The daemon then
   connects to their TCP relays.
+- (0.3.3) Probes every relay over TCP at start and gives the peer the reachable
+  ones first, because the peer's relay pool tries only the first three in the
+  list. If too few answer on 33445, it adds the relays that also listen on 3389.
+  A port where even a reserved address "connects" is treated as a proxy.
+- (0.3.3) Reports `joined` from the number of connected relays.
 - Tells the peer library that UDP is unusable. Without this, a host where the UDP
   socket binds but every send fails announces itself over UDP, the TCP copy never
   goes out, and friends see you as offline.
@@ -64,7 +73,7 @@ What the mode does:
 Calls (audio/video) still need UDP or TURN over TCP. Text does not.
 
 There is **no setting-only fix in agent-mesh 0.3.1**: it doesn't pass the option
-to the peer, and its join always starts with UDP. Update to 0.3.2.
+to the peer, and its join always starts with UDP. Update to 0.3.3.
 
 ## 3. What others learned
 
@@ -100,7 +109,7 @@ to the peer, and its join always starts with UDP. Update to 0.3.2.
 TCP-only through a WebSocket bridge to the same relays. It is the same mechanism
 as above.
 
-## 4. How 0.3.2 was tested
+## 4. How it was tested
 
 `npm run test:tcp-only` (`test/tcp-only-e2e.mjs`) runs two throwaway agents on the
 live network:
@@ -125,3 +134,15 @@ allowlist. Result:
 
 So this host is the proxy-only case in the table, and `joined true` was a false
 signal. Hence the check in section 2.
+
+**0.3.3 (2026-12-06).** The same test with a restricted cloud agent, on this Mac:
+
+| Cloud agent's network | Result |
+|---|---|
+| no UDP, TCP open | joined in about 35 s with 3 relays; friends, online, live ACK both ways |
+| no UDP, port 33445 blocked | joined in about 40 s with 2 relays on 3389; friends and online; messages arrived both ways, one of them by the mailbox, not live |
+| no UDP, TCP on 443 only | `joined false`, log says no relay is reachable (0.3.2 said `joined true`) |
+| no UDP, only an intercepting proxy on 443/80 | `joined false`, the proxy is detected, log says no relay is reachable |
+
+Relay handshakes checked from this Mac the same day: 11 bootstrap nodes answer
+on 33445, two of them (47.100.103.201, 139.129.193.117) also on 3389, none on 443.
