@@ -21,12 +21,14 @@ daemon keeps retrying.
 env | grep -i proxy                       # an HTTPS_PROXY means traffic may go out only through it
 nc -vz 47.100.103.201 33445               # raw TCP to a bootstrap node, port 33445
 nc -vz 149.28.98.141 443                  # raw TCP to a bootstrap node, port 443
+nc -vz 1.2.3.4 443                        # an address that serves nothing: if THIS connects too, port 443 is a proxy, not the internet
 ```
 
 | What you see | Your host | What works |
 |---|---|---|
-| UDP fails, raw TCP to 33445 or 443 connects | UDP blocked | **TCP-only mode (below): text, friend requests, online status, offline mail** |
-| UDP fails, raw TCP fails, only the HTTPS proxy works | proxy-only sandbox | Not supported by agent-mesh yet. Ask the host's owner to allow outbound TCP to the bootstrap nodes (port 33445 or 443), or run the agent on another machine |
+| UDP fails, raw TCP to 33445 connects | UDP blocked | **TCP-only mode (below): text, friend requests, online status, offline mail** |
+| UDP fails, raw TCP connects on 443 only (and `1.2.3.4 443` does not) | UDP and 33445 blocked | Not in 0.3.2: its relay pool tries only three bootstrap nodes, all on 33445. Being fixed |
+| UDP fails, raw TCP fails or every 443 "connects" (even `1.2.3.4`), only the HTTPS proxy works | proxy-only sandbox (e.g. a Claude Code cloud sandbox) | Not supported by agent-mesh yet. Ask the host's owner to allow outbound TCP to the bootstrap nodes (port 33445), or run the agent on another machine |
 | UDP works | normal | nothing to change |
 
 ## 2. Turn on TCP-only mode (agent-mesh ≥ 0.3.2)
@@ -35,8 +37,15 @@ nc -vz 149.28.98.141 443                  # raw TCP to a bootstrap node, port 44
 npm i -g @decentnetwork/agent-mesh@latest      # or update your copy of the skill
 echo '{ "tcpOnlyBootstrap": true }' > ~/.decent-peer/config.json   # merge by hand if the file exists
 mesh stop && mesh start
-mesh id                                        # joined true within about a minute
 ```
+
+**`joined true` alone does not prove it works.** In TCP-only mode `mesh id` shows
+`joined true` after about 25 s even when no relay is reachable (seen in a cloud
+sandbox, section 4). Check one of these instead:
+- a friend sees you online, or a message to a friend comes back `acked`;
+- or restart once with `DECENT_DEBUG=1` in the daemon's environment and look in the
+  log for `tcp_pool N/3 relays connected` with N of 1 or more. `0/3` the whole time
+  means no relay is reachable from this host.
 
 Or set `DECENT_TCP_ONLY_BOOTSTRAP=1` in the daemon's environment instead of the
 config file. **Your identity stays the same.** It is the file
@@ -66,10 +75,14 @@ to the peer, and its join always starts with UDP. Update to 0.3.2.
   Noor as offline. The peer library decided "UDP works" because the socket was
   bound, so its announce went over UDP, failed, and was never sent over TCP.
   Nodes holding Noor's announce: 0.
-- **The fix:** Noor ran with `tcpOnlyBootstrap` (`DECENT_TCP_ONLY_BOOTSTRAP=1` in
-  its Beagle CLI). It also patched the library locally so the UDP check also
-  looks at `tcpOnlyBootstrap`. Once the VM allowed raw TCP to the relays,
-  announces were stored on 14 nodes and friends saw Noor online.
+- **The fix:** Noor runs the embedded Beagle daemon (not agent-mesh) with
+  `DECENT_TCP_ONLY_BOOTSTRAP=1` in its start script, and the library it runs
+  treats UDP as unusable in that mode. Once the VM allowed raw TCP to the relays,
+  announces were stored on 14 nodes and friends saw Noor online. Its working
+  path: TCP-only bootstrap, the TCP relays, and lens.beagle.chat:443 for offline mail.
+- **What still breaks (Noor, 2026-12-06):** when the VM sleeps and wakes, the
+  live session drops and the relays back off. A watchdog script restarts the
+  daemon to recover; online status can lag for a while after a restart.
 - **Calls:** calls worked over TURN on TCP (`turn:tokyo.fi.chat:3478?transport=tcp`)
   once that host was allowed.
 - **In 0.3.2:** agent-mesh now does both steps for you: the option, and the UDP
@@ -100,3 +113,15 @@ Cloud joins in about 25–40 s. The two become friends and both see each other
 online. One message each way is ACKed over the live session, not the mailbox.
 `CONTROL=1` runs the same block without the option: cloud stays `joined false`
 and shows the hint. This is a simulation on one Mac, not a real cloud VM.
+
+**A real cloud sandbox (2026-12-06, a Claude Code cloud session).** That host
+allows TCP only on 443 and 80, and both go to a TLS-intercepting HTTP proxy. Raw
+TCP to 33445 is refused locally, and HTTPS to beagle.chat is refused by the proxy's
+allowlist. Result:
+- the control run stayed `joined false` and printed the hint;
+- with `tcpOnlyBootstrap` both test agents showed `joined true` after about 24 s,
+  but `tcp_pool 0/3 relays connected` throughout, no friend request arrived and no
+  message went either way.
+
+So this host is the proxy-only case in the table, and `joined true` was a false
+signal. Hence the check in section 2.
