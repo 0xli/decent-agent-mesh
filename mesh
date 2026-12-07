@@ -101,6 +101,9 @@ async function start(args) {
   mkdirSync(HOME, { recursive: true, mode: 0o700 });
   const env = { ...process.env, DECENT_PEER_HOME: HOME };
   if (o.web || o.port) env.MESH_WEB_PORT = String(port(o.port, 8770));
+  // Behind an HTTPS proxy, let Node's fetch and WebSocket use it (Node 24+), so
+  // the relay bridge and the offline mailbox can get out (RESTRICTED-NETWORKS.md).
+  if ((env.HTTPS_PROXY || env.https_proxy) && env.NODE_USE_ENV_PROXY === undefined) env.NODE_USE_ENV_PROXY = "1";
   const log = openSync(P("peerd.log"), "a");
   const p = spawn(process.execPath, [join(HERE, "peerd.mjs")], { cwd: HERE, env, detached: true, stdio: ["ignore", log, log] });
   p.unref();
@@ -189,7 +192,7 @@ switch (cmd) {
       const age = s.ts ? Math.round((Date.now() - Date.parse(s.ts)) / 1000) : null;
       console.log(`joined   ${pid || f ? s.joined : false}${age !== null ? `   heartbeat ${age}s ago${age > 120 && pid ? " (STALE: restart with mesh restart)" : ""}` : ""}`);
       console.log(`address  ${s.address}\nuserid   ${s.userid}`);
-      if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected; ${s.tcpReachable ?? "?"} bootstrap relay(s) reachable over TCP${s.tcpReachable === 0 ? " (this host cannot join: see docs/RESTRICTED-NETWORKS.md)" : ""}`);
+      if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected; ${s.tcpReachable ?? "?"} bootstrap relay(s) reachable ${s.relayBridge ? `through the HTTPS bridge ${s.relayBridge}` : "over TCP"}${s.tcpReachable === 0 ? " (this host cannot join: see docs/RESTRICTED-NETWORKS.md)" : ""}`);
       if (s.profile) console.log(`profile  name "${s.profile.name}"  description "${s.profile.description}"  avatar ${s.profile.avatar ?? "none"}`);
       if (Array.isArray(s.express)) console.log(`express  ${s.express.length ? s.express.map((e) => `${e.node} ${e.ok ? "ok" : "not ok"}`).join(", ") : "off"}`);
       if (s.web && (pid || f)) console.log(`web      ${s.web}`);
@@ -244,7 +247,7 @@ switch (cmd) {
     const s = status();
     if (!s) { console.log("daemon not started (no status.json). run: mesh start"); break; }
     console.log(`address ${s.address}\nuserid  ${s.userid}\nonline  ${s.online} joined ${s.joined} (${s.ts})`);
-    if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected, ${s.tcpReachable ?? "?"} reachable over TCP`);
+    if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected, ${s.tcpReachable ?? "?"} reachable ${s.relayBridge ? "through the HTTPS bridge" : "over TCP"}`);
     break;
   }
   case "whoami": console.log(rd("status.json") || "no status"); break;

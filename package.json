@@ -19,6 +19,7 @@
     "peerd.mjs",
     "outbox.mjs",
     "profile.mjs",
+    "relay-bridge.mjs",
     "web.mjs",
     "stop-hook.sh",
     "watch-inbox",

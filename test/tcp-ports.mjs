@@ -4,6 +4,8 @@
 //   MESH_TEST_TCP=proxy    every port is refused, except 443 and 80, which reach a
 //                          local "proxy" that answers any bytes with 400 Bad Request
 //                          (like the Claude Code cloud sandbox, 2026-12-06)
+//   MESH_TEST_TCP=connectproxy  every port is refused; only loopback works, where
+//                          the test runs an HTTP CONNECT proxy (HTTPS_PROXY)
 // Loopback connections are left alone.
 //   node --import ./test/no-udp.mjs --import ./test/tcp-ports.mjs peerd.mjs
 import net from "node:net";

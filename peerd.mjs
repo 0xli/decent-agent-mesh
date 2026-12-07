@@ -25,12 +25,14 @@
 // Env: DECENT_PEER_DIST (path to peer dist/index.js), DECENT_PEER_HOME
 // (default ~/.decent-peer), AGENT_NAME (default display name), MESH_WEB_PORT
 // (serve the read-only web view on 127.0.0.1:<port>; `mesh start --web` sets it),
-// DECENT_TCP_ONLY_BOOTSTRAP=1 (same as config.json "tcpOnlyBootstrap": true, below).
+// DECENT_TCP_ONLY_BOOTSTRAP=1 (same as config.json "tcpOnlyBootstrap": true, below),
+// DECENT_RELAY_BRIDGE=1|0|<wss URL> (same as config.json "relayBridge", below).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox } from "./outbox.mjs";
+import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
@@ -146,7 +148,14 @@ const SERVERS_URL = "https://beagle.chat/assets/bgservers.json";
 // UDP and never send the TCP copy, so nobody sees this agent online.
 // DECENT_FAULT_NO_UDP=1 makes it report port 0, exactly as in a browser, and every
 // announce goes over the relays. Calls still need UDP or TURN over TCP.
-const TCP_ONLY = CONFIG.tcpOnlyBootstrap === true || process.env.DECENT_TCP_ONLY_BOOTSTRAP === "1";
+// "relayBridge": reach the relays over HTTPS (443) through the relay bridge the
+// browser app uses, for hosts where TCP to 33445/3389 is blocked (relay-bridge.mjs).
+// Unset = automatic: used in TCP-only mode when no relay answers over raw TCP.
+// true or a wss:// URL (or a list, or DECENT_RELAY_BRIDGE) = always; false = never.
+const BRIDGE_SETTING = process.env.DECENT_RELAY_BRIDGE !== undefined
+  ? ({ "1": true, "0": false, "": undefined })[process.env.DECENT_RELAY_BRIDGE] ?? process.env.DECENT_RELAY_BRIDGE.split(",")
+  : CONFIG.relayBridge;
+const TCP_ONLY = CONFIG.tcpOnlyBootstrap === true || process.env.DECENT_TCP_ONLY_BOOTSTRAP === "1" || (BRIDGE_SETTING !== undefined && BRIDGE_SETTING !== false);
 if (TCP_ONLY) process.env.DECENT_FAULT_NO_UDP = "1";
 const SERVERS = await (async () => {
   try { return await (await fetch(SERVERS_URL, { signal: AbortSignal.timeout(8000) })).json(); }
@@ -198,7 +207,38 @@ if (TCP_ONLY) {
   if (intercepted.size) log(`tcp-only: port ${[...intercepted].join(", ")} is intercepted (a proxy answers for any address); relays on it are not usable`);
   const first = [...good, ...alt];
   log(`tcp-only: ${good.length} of ${good.length + bad.length} bootstrap relays reachable over TCP on their listed port${alt.length ? `, plus ${alt.length} on 3389` : ""}${first.length ? `; relay pool tries ${first.slice(0, POOL).map(key).join(", ")}` : ""}`);
-  if (!first.length) log(`tcp-only: NO relay reachable over raw TCP from this host, so it cannot join (proxy-only or firewalled). Allow outbound TCP to a bootstrap node on 33445 (or 3389), or run the agent elsewhere. See docs/RESTRICTED-NETWORKS.md`);
+  if (!first.length && BRIDGE_SETTING === false) log(`tcp-only: NO relay reachable over raw TCP from this host, so it cannot join (proxy-only or firewalled). Allow outbound TCP to a bootstrap node on 33445 (or 3389), or run the agent elsewhere. See docs/RESTRICTED-NETWORKS.md`);
+  else if (!first.length) log("tcp-only: no relay reachable over raw TCP; trying the HTTPS relay bridge");
+}
+
+// Relay bridge (see BRIDGE_SETTING): when it is on, every relay socket the peer
+// opens goes through wss://…/relay-ws instead of raw TCP.
+let RELAY_BRIDGE = null;
+if (TCP_ONLY && BRIDGE_SETTING !== false && (BRIDGE_SETTING !== undefined || TCP_REACHABLE === 0)) {
+  const bridges = typeof BRIDGE_SETTING === "string" ? [BRIDGE_SETTING] : Array.isArray(BRIDGE_SETTING) ? BRIDGE_SETTING : DEFAULT_BRIDGES;
+  if (!hasWebSocket()) log(`relay bridge: needs Node 22 or later (no WebSocket in Node ${process.version}); not used`);
+  else {
+    if ((process.env.HTTPS_PROXY || process.env.https_proxy) && process.env.NODE_USE_ENV_PROXY !== "1") log("relay bridge: HTTPS_PROXY is set but NODE_USE_ENV_PROXY is not; the bridge connection will bypass the proxy (start with `mesh start`, or set NODE_USE_ENV_PROXY=1, Node 24+)");
+    // The bridge connects only to bootstrap nodes in bgservers.json, on 33445, 3389 or 443.
+    const listed = new Set((SERVERS.bootstrapNodes ?? []).map((n) => n.ipv4 ?? n.host));
+    const ok = (n) => (!listed.size || listed.has(n.host)) && [33445, 3389, 443].includes(Number(n.port));
+    const cand = BOOTSTRAPS.filter(ok);
+    let reach = [], used = null;
+    for (const b of bridges) {
+      const r = await Promise.all(cand.map((n) => probeViaBridge(b, n.host, n.port)));
+      reach = cand.filter((_, i) => r[i]);
+      if (reach.length) { used = b; break; }
+    }
+    if (!used) log(`relay bridge: ${bridges.join(", ")} reached none of ${cand.length} relays (is HTTPS to the bridge allowed from this host?); cannot join. See docs/RESTRICTED-NETWORKS.md`);
+    else {
+      const rest = BOOTSTRAPS.filter((n) => !reach.includes(n));
+      BOOTSTRAPS.splice(0, BOOTSTRAPS.length, ...reach, ...rest);
+      install(bridges.slice(bridges.indexOf(used)), BOOTSTRAPS.filter(ok).map((n) => `${n.host}:${n.port}`));
+      RELAY_BRIDGE = used;
+      TCP_REACHABLE = reach.length;
+      log(`relay bridge: relays go through ${used} (HTTPS, port 443); ${reach.length} of ${cand.length} relays reachable through it`);
+    }
+  }
 }
 
 const EXPRESS_FALLBACK = [{ host: "lens.beagle.chat", port: 443, pk: "ECbs4GxwGzxGerNkmqDJFibEmevu8jAXqAZtikccvD95" }];
@@ -296,7 +336,7 @@ const advertised = () => { try { const u = peer.userInfo(); return { name: u.nam
 const writeStatus = (joined, online = true) => writeFileSync(P("status.json"), JSON.stringify(
   { name: NAME, address: peer.address(), userid: peer.userid(), online, joined, express: expressStatus(),
     profile: advertised(), pid: process.pid, web: WEB_PORT ? `http://127.0.0.1:${WEB_PORT}/` : null,
-    ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE } : {}), ts: now() }, null, 2));
+    ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE } : {}) } : {}), ts: now() }, null, 2));
 writeStatus(false);
 // profile.json edits (`mesh profile ...`) are applied live and re-sent to every friend.
 const profileWatch = watchProfile({ home: HOME, peer, defaultName: DEFAULT_NAME, log,
@@ -328,7 +368,7 @@ for (let attempt = 1; ; attempt++) {
 }
 if (TCP_ONLY) {
   for (let waited = 0; !relaysUp(); waited += 2) {
-    if (waited && waited % 60 === 0) log(`tcp-only: still no relay connected after ${waited} s (${TCP_REACHABLE} reachable over TCP, none completed the relay handshake); not joined`);
+    if (waited && waited % 60 === 0) log(`tcp-only: still no relay connected after ${waited} s (${TCP_REACHABLE} reachable${RELAY_BRIDGE ? " through the bridge" : " over TCP"}, none completed the relay handshake); not joined`);
     writeStatus(false);
     await new Promise((r) => setTimeout(r, 2000));
   }

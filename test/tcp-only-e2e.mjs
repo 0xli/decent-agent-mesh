@@ -13,12 +13,19 @@
 // MESH_TEST_TCP=no33445: every TCP port but 33445; must join through the relays
 //   that also listen on 3389 and deliver both ways. A live ACK is not required:
 //   on 2026-12-06 the cloud->home message went by Express ("offline").
-// MESH_TEST_TCP=443only: TCP on 443 only. No relay listens on 443 today, so cloud
-//   must stay joined:false (0.3.2 said joined:true here).
+// MESH_TEST_TCP=443only: TCP on 443 only. No relay listens on 443, so cloud must
+//   join through the HTTPS relay bridge (relay-bridge.mjs) and deliver both ways
+//   live. With NO_BRIDGE=1 ("relayBridge": false) it must stay joined:false
+//   (0.3.2 said joined:true here).
+// MESH_TEST_TCP=connectproxy: no direct TCP at all; cloud has HTTPS_PROXY pointing
+//   at a CONNECT proxy this test runs, and must join through the bridge via it.
 // MESH_TEST_TCP=proxy: cloud gets only an intercepting proxy on 443/80 (like a
-// Claude Code cloud sandbox); it must say no relay is reachable and stay joined:false.
+// Claude Code cloud sandbox); the bridge cannot get through it either, so it must
+// say no relay is reachable and stay joined:false.
 // Fresh identities in the scratch dir only; every daemon it starts is stopped.
 import { spawn, execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import { connect as netConnect } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -40,7 +47,7 @@ async function until(what, cond, ms) {
 }
 
 const agents = {
-  cloud: { name: "cloud", noUdp: true, config: { tcpOnlyBootstrap: process.env.CONTROL !== "1" } },
+  cloud: { name: "cloud", noUdp: true, config: { tcpOnlyBootstrap: process.env.CONTROL !== "1", ...(process.env.NO_BRIDGE === "1" ? { relayBridge: false } : {}) } },
   home: { name: "home", noUdp: false, config: {} },
 };
 for (const a of Object.values(agents)) {
@@ -49,6 +56,21 @@ for (const a of Object.values(agents)) {
   if (a.home === join(process.env.HOME ?? "", ".decent-peer")) throw new Error("refusing to use ~/.decent-peer");
   a.f = (x) => join(a.home, x);
   writeFileSync(a.f("config.json"), JSON.stringify(a.config));
+}
+// connectproxy: an HTTP CONNECT proxy in this (unrestricted) process.
+const proxied = new Set();
+let PROXY_URL = "";
+if (TCP_MODE === "connectproxy") {
+  const srv = createServer((_q, r) => { r.writeHead(405); r.end(); });
+  srv.on("connect", (req, cs, head) => {
+    proxied.add(req.url);
+    const [h, p] = req.url.split(":");
+    const up = netConnect(Number(p), h, () => { cs.write("HTTP/1.1 200 Connection Established\r\n\r\n"); up.write(head); up.pipe(cs); cs.pipe(up); });
+    up.on("error", () => cs.destroy()); cs.on("error", () => up.destroy());
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  srv.unref();
+  PROXY_URL = `http://127.0.0.1:${srv.address().port}`;
 }
 const procs = new Set();
 function startDaemon(a) {
@@ -59,6 +81,7 @@ function startDaemon(a) {
   const env = { ...process.env, DECENT_PEER_HOME: a.home, AGENT_NAME: a.name, DECENT_EXPRESS_PUSH_REGISTER: "0" };
   delete env.DECENT_TCP_ONLY_BOOTSTRAP; delete env.DECENT_FAULT_NO_UDP;
   if (!a.noUdp) delete env.MESH_TEST_TCP;
+  if (a.noUdp && PROXY_URL) Object.assign(env, { HTTPS_PROXY: PROXY_URL, NODE_USE_ENV_PROXY: "1" });
   const p = spawn(process.execPath, args, { cwd: REPO, stdio: ["ignore", out, out], env });
   a.proc = p; a.startedAt = Date.now(); procs.add(p);
   p.on("exit", () => procs.delete(p));
@@ -92,12 +115,12 @@ async function main() {
     say(`control: cloud still joined:false after 60 s; ENETUNREACH in log: ${/ENETUNREACH/.test(log)}; hint shown: ${/tcpOnlyBootstrap/.test(log)}`);
     return;
   }
-  if (TCP_MODE === "proxy" || TCP_MODE === "443only") {
+  if (TCP_MODE === "proxy" || (TCP_MODE === "443only" && process.env.NO_BRIDGE === "1")) {
     await sleep(70_000);
     const s = status(cloud);
     const log = read(cloud.f("peerd.log"));
     if (s?.joined) throw new Error(`${TCP_MODE}: cloud reports joined:true with no relay connected (the 0.3.2 false positive)`);
-    if (TCP_MODE === "proxy" && !/NO relay reachable/.test(log)) throw new Error("proxy: no 'NO relay reachable' line in the log");
+    if (TCP_MODE === "proxy" && !/NO relay reachable|reached none of/.test(log)) throw new Error("proxy: the log does not say that no relay is reachable");
     if (TCP_MODE === "443only" && !/NO relay reachable|still no relay connected/.test(log)) throw new Error("443only: the log does not say that no relay is reachable or connected");
     say(`${TCP_MODE}: cloud joined:false after 70 s, tcpRelays ${s?.tcpRelays}, tcpReachable ${s?.tcpReachable}; intercept detected: ${/is intercepted/.test(log)}`);
     say("PASS");
@@ -109,6 +132,8 @@ async function main() {
     a.userid = s.userid; a.address = s.address;
     say(`${a.name}: joined in ${((Date.now() - a.startedAt) / 1000).toFixed(0)} s, userid ${a.userid}${s.tcpOnly ? `, ${s.tcpRelays} relay(s) connected, ${s.tcpReachable} reachable` : ""}`);
     if (s.tcpOnly && !(s.tcpRelays > 0)) throw new Error(`${a.name} reports joined with 0 relays connected`);
+    if (a === cloud && (TCP_MODE === "443only" || TCP_MODE === "connectproxy") && !s.relayBridge) throw new Error(`${TCP_MODE}: cloud joined but not through the relay bridge`);
+    if (s.relayBridge) say(`${a.name}: relays through ${s.relayBridge}`);
   }
   writeFileSync(home.f("allow.txt"), cloud.userid + "\n");
   writeFileSync(cloud.f("allow.txt"), home.userid + "\n");
@@ -130,6 +155,7 @@ async function main() {
   }
   const udpSends = (read(cloud.f("peerd.log")).match(/ENETUNREACH/g) ?? []).length;
   say(`cloud log ENETUNREACH lines: ${udpSends}`);
+  if (PROXY_URL) say(`cloud went out only through the proxy, to: ${[...proxied].join(", ")}`);
   say(`cloud relay lines: ${read(cloud.f("peerd.log")).split("\n").filter((l) => /tcp-only/.test(l)).map((l) => l.replace(/^\S+\s+/, "")).join(" | ")}`);
   say("PASS");
 }
