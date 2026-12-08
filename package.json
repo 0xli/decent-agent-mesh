@@ -20,6 +20,7 @@
     "outbox.mjs",
     "profile.mjs",
     "relay-bridge.mjs",
+    "tools/net-probe.mjs",
     "web.mjs",
     "stop-hook.sh",
     "watch-inbox",

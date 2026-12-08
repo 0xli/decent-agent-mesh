@@ -22,7 +22,8 @@
 //   mesh requests                 print incoming friend requests
 //   mesh friends                  print established friends
 //   mesh whoami                   print daemon status.json
-import { spawn } from "node:child_process";
+//   mesh probe [--json]           test this host's network; prints the level (L0-L3) to use
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -336,6 +337,11 @@ switch (cmd) {
   }
   case "requests": { const r = jsonl("requests.jsonl"); console.log(r.length ? JSON.stringify(r, null, 2) : "no requests"); break; }
   case "friends": console.log(rd("friends.json") || "no friends yet"); break;
+  case "probe": {
+    // what this host's network allows, and which level (L0-L3) fits: tools/net-probe.mjs
+    const r = spawnSync(process.execPath, [join(HERE, "tools", "net-probe.mjs"), ...a], { stdio: "inherit" });
+    process.exit(r.status ?? 1);
+  }
   case "daemon": {
     // foreground daemon (for pm2 / systemd / launchd): same as `node peerd.mjs`
     process.env.DECENT_PEER_HOME = HOME;
@@ -354,6 +360,7 @@ switch (cmd) {
             mesh watch [--interval 5] [--timeout S] [--json]   (blocks until a message is unread)
             mesh hook [--path]   (Claude Code Stop hook: "command": "mesh hook")
   web view: mesh web [--port 8770]   (read-only, 127.0.0.1 only)
+  network:  mesh probe [--json]   (what this host can reach; which level, L0-L3, to use)
 home: ${HOME}  (set DECENT_PEER_HOME for another identity)`);
     if (cmd && cmd !== "help" && cmd !== "--help" && cmd !== "-h") process.exit(1);
 }

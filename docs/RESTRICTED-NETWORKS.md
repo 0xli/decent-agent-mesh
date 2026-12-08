@@ -17,6 +17,24 @@ daemon keeps retrying.
 
 ## 1. Check what the host allows
 
+One command tests everything below and names the level to use (L0 native,
+L1 TCP-only, L2 HTTPS bridge, L3 hosted identity). It prints no addresses, so the
+output can be pasted into a public issue:
+
+```bash
+npx -y @decentnetwork/agent-mesh probe       # or, in a checkout: node tools/net-probe.mjs [--json]
+```
+
+It checks: UDP out and back (a STUN request), raw TCP to a relay on 33445, 3389
+and 443, TCP to an address that serves nothing (an intercepting proxy answers it),
+HTTPS_PROXY / HTTP_PROXY, HTTPS to beagle.chat direct and through the proxy, CONNECT
+to bridge.beagle.chat:443 through the proxy, the relay bridge WebSocket up to
+`{"t":"connect"}`, the Express mailbox (lens:443), TURN over TLS on 443 (calls),
+the Node version, and whether a detached process outlives its parent. It cannot
+check whether processes survive VM sleep or the end of the agent's session.
+
+By hand:
+
 ```bash
 env | grep -i proxy                       # an HTTPS_PROXY means traffic may go out only through it
 nc -vz 47.100.103.201 33445               # raw TCP to a bootstrap node, port 33445
@@ -198,3 +216,18 @@ on 33445, two of them (47.100.103.201, 139.129.193.117) also on 3389, none on 44
 
 `MESH_TEST_TCP=443only`, `connectproxy`, `proxy` and `NO_BRIDGE=1` select these in
 `npm run test:tcp-only`. Not yet tried on a real cloud host.
+
+**`mesh probe` (2026-12-08).** On this Mac, with `--import ./test/no-udp.mjs --import ./test/tcp-ports.mjs`
+and `test/connect-proxy.mjs` as the proxy:
+
+| Simulated network | Verdict |
+|---|---|
+| normal (no simulation) | L0 native |
+| no UDP | L1 TCP-only |
+| no UDP, no 33445 | L1 TCP-only (relay on 3389) |
+| no UDP, TCP on 443 only | L2 HTTPS bridge, direct |
+| no UDP, no direct TCP, CONNECT proxy in `HTTPS_PROXY` | L2 HTTPS bridge, via proxy (`mesh start` hint) |
+| same, but the proxy allows only beagle.chat and lens (403 for the bridge) | L3, with "ask to allow bridge/lens/turn.beagle.chat" |
+| no UDP, a fake proxy on 443/80 that answers 400 (the cloud sandbox) | L3 (443 intercepted, not TLS) |
+
+It also ran from a packed tarball with `npx -y --package=file:<tgz> -- mesh probe` (about 6 s).
