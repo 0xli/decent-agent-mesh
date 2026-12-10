@@ -22,6 +22,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { createFileSender } from "./files.mjs";
 
 export const OUTBOX_DEFAULTS = {
   tickMs: 1500,
@@ -60,6 +61,13 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   const CURSOR = P(".outbox.cursor");
   const iso = () => new Date().toISOString();
   const running = new Set(); // jobs with an attempt in progress
+  const sendFile = createFileSender({
+    peer,
+    log,
+    ...(overrides.fileMaxBytes ? { maxBytes: overrides.fileMaxBytes } : {}),
+    ...(overrides.inlineMaxBytes ? { inlineMaxBytes: overrides.inlineMaxBytes } : {}),
+    ...(overrides.transferTimeoutMs ? { transferTimeoutMs: overrides.transferTimeoutMs } : {}),
+  });
   let timer;
 
   function readLines() {
@@ -166,6 +174,8 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     switch (cmd.type) {
       case "send":
         return sendText(job.key, typeof cmd.text === "string" ? cmd.text : String(cmd.text ?? ""), job.deliveryId);
+      case "send-file":
+        return sendFile(job.key, cmd.path, cmd.name);
       case "friend":
         await peer.sendFriendRequest(cmd.to, cmd.hello ?? `hello from ${name}`);
         return "dispatched";
@@ -193,7 +203,11 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       const receipt = { ts: iso(), line: job.line, type: job.cmd.type, to: job.cmd.to, delivery, attempts: job.attempts };
       if (job.deliveryId) receipt.deliveryId = job.deliveryId;
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
-      const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
+      const what = job.cmd.type === "send"
+        ? `: ${String(job.cmd.text).slice(0, 80)}`
+        : job.cmd.type === "send-file"
+          ? `: ${job.cmd.name ?? job.cmd.path}`
+          : "";
       log(`SENT ${label(job)} [${delivery}]${what}`);
     } catch (e) {
       const msg = e?.message ?? String(e);

@@ -32,6 +32,7 @@ import { homedir } from "node:os";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox } from "./outbox.mjs";
+import { attachFileReceiver } from "./files.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
 
@@ -300,6 +301,7 @@ peer.onText((msg) => {
   appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text: msg.text, via }) + "\n");
   log(`RECV ${msg.pubkey} (${via}): ${msg.text}`);
 });
+attachFileReceiver({ home: HOME, peer, log });
 peer.onFriendRequest(async (req) => {
   const from = req.userid ?? req.pubkey;
   // name/description/avatar travel in the request; the web view shows them on the request card.

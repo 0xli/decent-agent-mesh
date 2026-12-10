@@ -24,9 +24,9 @@
 //   mesh whoami                   print daemon status.json
 //   mesh probe [--json]           test this host's network; prints the level (L0-L3) to use
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
 
@@ -322,6 +322,20 @@ switch (cmd) {
     }
     break;
   }
+  case "send-file": {
+    const o = flags(a, { name: "value" });
+    if (o._.length < 2) { console.error("usage: mesh send-file <userid> <path> [--name <filename>]"); process.exit(1); }
+    const [to, rawPath] = o._;
+    const absPath = resolve(rawPath);
+    let st;
+    try { st = statSync(absPath); } catch { console.error(`file not found: ${absPath}`); process.exit(1); }
+    if (!st.isFile()) { console.error(`not a regular file: ${absPath}`); process.exit(1); }
+    if (st.size === 0) { console.error(`file is empty: ${absPath}`); process.exit(1); }
+    const filename = o.name || basename(absPath);
+    out({ type: "send-file", to, path: absPath, name: filename });
+    console.log(`queued file -> ${to} (${filename}, ${st.size} bytes)`);
+    break;
+  }
   case "friend": {
     if (!a[0]) { console.error("usage: mesh friend <address | name> [hello]"); process.exit(1); }
     const target = await friendTarget(a[0]);
@@ -356,7 +370,8 @@ switch (cmd) {
             mesh daemon [--web]   (foreground, for pm2/systemd/launchd)
   profile:  mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none] [--clear]
   friends:  mesh id | friend <address|name> [hello] | requests | accept <userid> | friends
-  messages: mesh send <userid> <text> | inbox [--json] | peek [--json]
+  messages: mesh send <userid> <text> | send-file <userid> <path> [--name <name>]
+            mesh inbox [--json] | peek [--json]
             mesh watch [--interval 5] [--timeout S] [--json]   (blocks until a message is unread)
             mesh hook [--path]   (Claude Code Stop hook: "command": "mesh hook")
   web view: mesh web [--port 8770]   (read-only, 127.0.0.1 only)

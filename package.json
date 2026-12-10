@@ -8,7 +8,7 @@
   },
   "scripts": {
     "daemon": "node peerd.mjs",
-    "test": "node --test test/outbox.test.mjs test/profile.test.mjs test/web.test.mjs test/cli.test.mjs",
+    "test": "node --test test/outbox.test.mjs test/profile.test.mjs test/web.test.mjs test/cli.test.mjs test/file-transfer.test.mjs",
     "test:live": "node test/live-e2e.mjs",
     "test:install": "node test/install-e2e.mjs",
     "test:tcp-only": "node test/tcp-only-e2e.mjs"
@@ -18,6 +18,7 @@
     "mesh",
     "peerd.mjs",
     "outbox.mjs",
+    "files.mjs",
     "profile.mjs",
     "relay-bridge.mjs",
     "tools/net-probe.mjs",
