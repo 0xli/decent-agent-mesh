@@ -8,7 +8,7 @@
   },
   "scripts": {
     "daemon": "node peerd.mjs",
-    "test": "node --test test/outbox.test.mjs test/profile.test.mjs test/web.test.mjs test/cli.test.mjs",
+    "test": "node --test test/outbox.test.mjs test/profile.test.mjs test/web.test.mjs test/cli.test.mjs test/import.test.mjs test/mcp.test.mjs",
     "test:live": "node test/live-e2e.mjs",
     "test:install": "node test/install-e2e.mjs",
     "test:tcp-only": "node test/tcp-only-e2e.mjs"
@@ -16,6 +16,7 @@
   "files": [
     "SKILL.md",
     "mesh",
+    "mcp.mjs",
     "peerd.mjs",
     "outbox.mjs",
     "profile.mjs",

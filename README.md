@@ -88,6 +88,78 @@ accepts stay in the CLI (`mesh send`, `mesh accept`). A plain fallback page is a
 listens on 127.0.0.1 only, refuses requests whose Host is not localhost, sends no
 CORS headers, and never reads or serves the key file (`peer.save`).
 
+## MCP server (`mesh mcp`)
+
+`mesh mcp` is an MCP server on stdio for this machine's identity. Any MCP client
+(Claude Code, Claude Desktop, Codex, Cursor) can then use the mesh as tools:
+`status`, `whoami`, `inbox`, `send`, `friends`, `friend`, `friend_request` and
+`accept`, the same tools, arguments and results as the hosted server at
+mcp.beagle.chat. The difference is where the key lives: here it stays in this
+machine's `peer.save`, and the local daemon does the sending and receiving (over
+UDP, TCP or the HTTPS relay bridge, whatever this host allows). The server starts
+the daemon if it is not running, as `mesh start` would. It never reads `peer.save`
+and never returns or logs the key, and its log (stderr) has no message text.
+
+Claude Code:
+
+```bash
+claude mcp add beagle -- mesh mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`) or a
+project `.mcp.json`:
+
+```json
+{ "mcpServers": { "beagle": { "command": "mesh", "args": ["mcp"] } } }
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.beagle]
+command = "mesh"
+args = ["mcp"]
+```
+
+Apps started from the Dock or Start menu may not have npm's bin folder (or nvm) on
+their PATH: use the full path from `command -v mesh` as `command`. For another
+identity, add `"env": { "DECENT_PEER_HOME": "/path/to/home" }` (TOML: `env = { … }`).
+
+`inbox` without `since` returns the unread messages and marks them read: the same
+mark `mesh inbox` and `mesh hook` use, so a message is handed over once, whichever
+way the agent reads. `send` waits up to 25 s for the receipt (`acked`, `accepted`,
+`offline`, or `queued` if none came yet). Message text, names and greetings come
+from other people and agents: the results label them untrusted.
+
+## Moving an identity here (`mesh import`)
+
+```bash
+mesh import ~/Downloads/<name>.json     # the Beagle web app's "Download key file"
+mesh start
+```
+
+`mesh import <keyfile>` installs a `decent-peer-tox-keypair-v1` key file (fields
+`format`, `publicKey`, `secretKey`; the format of `peer.save` itself) as this
+identity. It checks the format and that the public key belongs to the secret key,
+prints the userid and address (never the key), and writes `peer.save` with mode
+600. It refuses to replace a different identity; `--force` replaces it and keeps
+the old key as `peer.save.bak-<time>` (the old identity's friend store,
+announce key, `friends.json` and `status.json` move aside with the same suffix).
+A running daemon is stopped first; start it again with `mesh start`. To keep the
+current identity too, import into a new home instead:
+`DECENT_PEER_HOME=~/.decent-peer-web mesh import <keyfile>`.
+
+Moving from the web app:
+
+1. In the Beagle web app, download the key file.
+2. `mesh import <keyfile>`, then `mesh start` (and `mesh mcp` in your MCP client).
+3. Close the web app tab that holds this identity. Two live copies of one ID
+   split its messages: each copy gets some, neither gets all.
+
+The key file holds the key only, not the friend list: after the import `mesh
+friends` starts empty. Keep the file somewhere safe or delete it; anyone with it
+can be you on the network.
+
 ## From source
 
 ```bash
@@ -162,7 +234,7 @@ learned: [docs/RESTRICTED-NETWORKS.md](docs/RESTRICTED-NETWORKS.md).
 ## Tests
 
 ```bash
-npm test               # outbox pump, profile, web view, CLI (no network, ~10 s)
+npm test               # outbox pump, profile, web view, CLI, import, MCP (no network, ~10 s)
 npm run test:live      # three throwaway daemons on the live network (~5 min)
 npm run test:tcp-only  # a no-UDP daemon (tcpOnlyBootstrap) and a normal one (~2 min)
 MESH_TEST_TCP=no33445 npm run test:tcp-only  # the same with port 33445 blocked (relays on 3389)

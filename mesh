@@ -23,8 +23,12 @@
 //   mesh friends                  print established friends
 //   mesh whoami                   print daemon status.json
 //   mesh probe [--json]           test this host's network; prints the level (L0-L3) to use
+//   mesh mcp                      MCP server on stdio for this identity ({"command":"mesh","args":["mcp"]});
+//                                 starts the daemon if it is not running
+//   mesh import <keyfile> [--force] install a decent-peer-tox-keypair-v1 key file (the Beagle web app's
+//                                 "Download key file") as this identity's peer.save
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,12 +97,13 @@ const port = (v, dflt) => {
   return n;
 };
 
+// Throws when the daemon cannot be started (the CLI prints it and exits 1; `mesh mcp` reports it).
 async function start(args) {
   const o = flags(args, { web: "bool", port: "value" });
   const pid = daemonPid();
   if (pid) { console.log(`already running (pid ${pid}) for ${HOME}`); return; }
   const f = foreignDaemon();
-  if (f) { console.error(foreignMsg(f)); process.exit(1); }
+  if (f) throw new Error(foreignMsg(f));
   mkdirSync(HOME, { recursive: true, mode: 0o700 });
   const env = { ...process.env, DECENT_PEER_HOME: HOME };
   if (o.web || o.port) env.MESH_WEB_PORT = String(port(o.port, 8770));
@@ -115,9 +120,8 @@ async function start(args) {
     if (Number(rd("peerd.pid")) === p.pid) break;
   }
   if (p.exitCode !== null || !alive(p.pid)) {
-    console.error(`daemon exited at start (code ${p.exitCode}); last log lines:`);
-    console.error(rd("peerd.log").trimEnd().split("\n").slice(-15).join("\n"));
-    process.exit(1);
+    throw new Error(`daemon exited at start (code ${p.exitCode}); last log lines:\n` +
+      rd("peerd.log").trimEnd().split("\n").slice(-15).join("\n"));
   }
   console.log(`started (pid ${p.pid}); home ${HOME}; log ${P("peerd.log")}`);
   if (env.MESH_WEB_PORT) {
@@ -180,10 +184,91 @@ async function friendTarget(x) {
   return { address, name };
 }
 
+// `mesh import <keyfile>`: the key file format @decentnetwork/peer keeps in peer.save, and the
+// Beagle web app's "Download key file" produces: {format, publicKey, secretKey}, each key 32 bytes hex.
+const KEY_FORMAT = "decent-peer-tox-keypair-v1";
+// The X25519 public key that belongs to a secret key (what nacl.box.keyPair.fromSecretKey gives).
+const X25519_PKCS8 = Buffer.from("302e020100300506032b656e04220420", "hex");
+async function x25519Public(secretHex) {
+  const { createPrivateKey, createPublicKey } = await import("node:crypto");
+  const priv = createPrivateKey({ key: Buffer.concat([X25519_PKCS8, Buffer.from(secretHex, "hex")]), format: "der", type: "pkcs8" });
+  return createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+}
+// Parse and check a key file. Returns { publicKey, secretKey } (lower-case hex) or throws; never echoes a key.
+async function readKeyFile(path) {
+  let k;
+  try { k = JSON.parse(readFileSync(path, "utf8")); } catch (e) { throw new Error(`${path}: not a readable JSON key file (${e.code ?? "invalid JSON"})`); }
+  if (!k || typeof k !== "object" || k.format !== KEY_FORMAT) throw new Error(`${path}: not a ${KEY_FORMAT} key file (format is ${JSON.stringify(k?.format ?? null)})`);
+  const hex64 = /^[0-9a-fA-F]{64}$/;
+  if (typeof k.publicKey !== "string" || !hex64.test(k.publicKey)) throw new Error(`${path}: publicKey must be 64 hex characters (32 bytes)`);
+  if (typeof k.secretKey !== "string" || !hex64.test(k.secretKey)) throw new Error(`${path}: secretKey must be 64 hex characters (32 bytes)`);
+  const publicKey = k.publicKey.toLowerCase(), secretKey = k.secretKey.toLowerCase();
+  if ((await x25519Public(secretKey)) !== publicKey) throw new Error(`${path}: publicKey does not belong to secretKey (damaged or edited key file)`);
+  return { publicKey, secretKey };
+}
+async function idOf(publicKeyHex) {
+  const { carrierAddressFromPublicKey, carrierIdFromPublicKey } = await import("@decentnetwork/peer");
+  const pk = Uint8Array.from(Buffer.from(publicKeyHex, "hex"));
+  return { userid: carrierIdFromPublicKey(pk), address: carrierAddressFromPublicKey(pk) };
+}
+async function importKey(args) {
+  const o = flags(args, { force: "bool" });
+  if (o._.length !== 1) { console.error("usage: mesh import <keyfile> [--force]"); process.exit(1); }
+  let key;
+  try { key = await readKeyFile(o._[0]); } catch (e) { console.error(e.message); process.exit(1); }
+  const { userid, address } = await idOf(key.publicKey);
+  const save = P("peer.save");
+  if (existsSync(save)) {
+    let cur = null;
+    try { cur = await readKeyFile(save); } catch { /* unreadable or damaged: different from the import */ }
+    if (cur && cur.publicKey === key.publicKey && cur.secretKey === key.secretKey) {
+      console.log(`this identity is already installed in ${HOME}\nuserid  ${userid}\naddress ${address}`);
+      return;
+    }
+    if (!o.force) {
+      console.error(`${save} already holds a different identity${cur ? ` (userid ${(await idOf(cur.publicKey)).userid})` : " (unreadable)"}.\n` +
+        `Importing would replace it. Use another home (DECENT_PEER_HOME=<dir> mesh import ...), or add --force:\n` +
+        `the old key is then kept as peer.save.bak-<time>.`);
+      process.exit(1);
+    }
+  }
+  // The daemon holds the key in memory and rewrites its files: stop it first.
+  const foreign = foreignDaemon();
+  if (foreign) { console.error(foreignMsg(foreign).replace(" before\nmesh start", " before\nmesh import").replace(", or two daemons would send every message twice", "")); process.exit(1); }
+  const wasRunning = !!daemonPid();
+  if (wasRunning) await stop();
+  mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  if (existsSync(save)) {
+    // Keep the old key. Files tied to the old identity move aside with it, so the new identity
+    // does not inherit its friend list (peer.save.friends.json), its announce key or its status.
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    copyFileSync(save, `${save}.bak-${stamp}`, fsConstants.COPYFILE_EXCL);
+    chmodSync(`${save}.bak-${stamp}`, 0o600);
+    console.log(`old key kept as ${save}.bak-${stamp}`);
+    for (const name of ["peer.save.friends.json", "announce-data-key.json", "friends.json", "status.json"]) {
+      if (existsSync(P(name))) { renameSync(P(name), `${P(name)}.bak-${stamp}`); console.log(`moved ${name} -> ${name}.bak-${stamp}`); }
+    }
+  }
+  const tmp = `${save}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify({ format: KEY_FORMAT, publicKey: key.publicKey, secretKey: key.secretKey }, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, save);
+  console.log(`imported into ${save}\nuserid  ${userid}\naddress ${address}`);
+  console.log(`${wasRunning ? "the daemon was stopped; " : ""}start it with: mesh start`);
+  console.log("If this identity is still open in the Beagle web app (or anywhere else), close it there: two live copies of one ID split its messages.");
+}
+
 switch (cmd) {
-  case "start": await start(a); break;
+  case "import": await importKey(a); break;
+  case "mcp": {
+    // stdout carries JSON-RPC only: everything else (start messages included) goes to stderr.
+    console.log = console.error;
+    const { serveStdio } = await import("./mcp.mjs");
+    await serveStdio({ home: HOME, ensureDaemon: async () => { if (!daemonPid() && !foreignDaemon()) await start([]); } });
+    break;
+  }
+  case "start": try { await start(a); } catch (e) { console.error(e.message); process.exit(1); } break;
   case "stop": await stop(); break;
-  case "restart": { await stop(); await start(a); break; }
+  case "restart": { await stop(); try { await start(a); } catch (e) { console.error(e.message); process.exit(1); } break; }
   case "status": {
     const pid = daemonPid();
     const s = status();
@@ -361,6 +446,12 @@ switch (cmd) {
             mesh hook [--path]   (Claude Code Stop hook: "command": "mesh hook")
   web view: mesh web [--port 8770]   (read-only, 127.0.0.1 only)
   network:  mesh probe [--json]   (what this host can reach; which level, L0-L3, to use)
+  MCP:      mesh mcp   (MCP server on stdio; client config {"command":"mesh","args":["mcp"]};
+                        tools status whoami inbox send friends friend friend_request accept;
+                        starts the daemon if it is not running)
+  identity: mesh import <keyfile> [--force]   (install a key file, e.g. from the Beagle web app's
+                        "Download key file", as this identity; --force replaces a different one,
+                        keeping the old key as peer.save.bak-<time>; prints the userid, never the key)
 home: ${HOME}  (set DECENT_PEER_HOME for another identity)`);
     if (cmd && cmd !== "help" && cmd !== "--help" && cmd !== "-h") process.exit(1);
 }
