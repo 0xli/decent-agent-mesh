@@ -140,9 +140,11 @@ Beagle web app's "Download key file") as this identity's `peer.save`. It checks 
 format and that the public key matches the secret key, and prints the userid, never
 the key. It refuses to replace a different identity unless `--force` (the old key
 is kept as `peer.save.bak-<time>`); a running daemon is stopped first, so run
-`mesh start` afterwards. From the web app: download the key file, `mesh import`,
-`mesh start`, then **close the web tab**: two live copies of one ID split its
-messages. The key file has no friend list; `mesh friends` starts empty.
+`mesh start` afterwards. From the web app: download the key file, **close the web
+tab** (only one copy of an identity may run; two live copies split its messages),
+then `mesh import` and `mesh start`. A key file from the web app (from 2026-12)
+carries the friend list: accepted friends come back as friends, pending requests
+are sent again. An older key file has none, so `mesh friends` starts empty.
 
 ## When to check the inbox
 

@@ -205,7 +205,90 @@ async function readKeyFile(path) {
   if (typeof k.secretKey !== "string" || !hex64.test(k.secretKey)) throw new Error(`${path}: secretKey must be 64 hex characters (32 bytes)`);
   const publicKey = k.publicKey.toLowerCase(), secretKey = k.secretKey.toLowerCase();
   if ((await x25519Public(secretKey)) !== publicKey) throw new Error(`${path}: publicKey does not belong to secretKey (damaged or edited key file)`);
-  return { publicKey, secretKey };
+  return { publicKey, secretKey, friends: await keyFileFriends(k.friends) };
+}
+
+// The optional `friends` array a Beagle web key file carries (beagle-web src/keyfile-friends.js):
+// [{userid, address?, name?, pending?}]. Entries that do not check out are dropped, never fatal: the
+// key is what matters. An address is kept only if it belongs to the userid.
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function b58bytes(s) {
+  if (typeof s !== "string" || !s) return null;
+  let n = 0n;
+  for (const c of s) { const i = B58.indexOf(c); if (i < 0) return null; n = n * 58n + BigInt(i); }
+  const out = [];
+  while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; }
+  for (const c of s) { if (c !== "1") break; out.unshift(0); }
+  return Uint8Array.from(out);
+}
+async function keyFileFriends(list) {
+  if (!Array.isArray(list)) return [];
+  const { carrierAddressFromPublicKey, carrierIdFromAddress, parseCarrierAddress } = await import("@decentnetwork/peer");
+  const out = [], seen = new Set();
+  for (const f of list.slice(0, 2000)) {
+    if (!f || typeof f !== "object") continue;
+    const pk = b58bytes(f.userid);
+    if (!pk || pk.length !== 32 || seen.has(f.userid)) continue;
+    seen.add(f.userid);
+    let address, nospam = 0;
+    try { if (carrierIdFromAddress(f.address) === f.userid) { address = f.address; nospam = parseCarrierAddress(address).nospam; } } catch { /* no usable address */ }
+    out.push({
+      userid: f.userid, nospam, address: address ?? carrierAddressFromPublicKey(pk, 0), hasAddress: !!address,
+      name: typeof f.name === "string" ? f.name.slice(0, 128) : "", pending: f.pending === true,
+    });
+  }
+  return out;
+}
+
+// Put the key file's friends into this home: an accepted friend becomes a stored friend record (what
+// the peer writes when it accepts a request), so the friendship carries over as it was; a friend whose
+// request was never accepted gets a friend line in the outbox (sent again once the daemon runs).
+// Friends already in the store are left alone. Returns {added, requested, kept, skipped}.
+function installFriends(friends, hello) {
+  const r = { added: 0, requested: 0, kept: 0, skipped: 0 };
+  if (!friends.length) return r;
+  let store = [];
+  try { store = JSON.parse(rd("peer.save.friends.json") || "[]"); } catch { store = []; }
+  if (!Array.isArray(store)) store = [];
+  const have = new Set(store.map((x) => x?.pubkey));
+  const now = Date.now(), lines = [];
+  for (const f of friends) {
+    if (have.has(f.userid)) { r.kept++; continue; }
+    if (f.pending) {
+      if (!f.hasAddress) { r.skipped++; continue; } // a request needs their real address (nospam)
+      lines.push({ type: "friend", to: f.address, hello });
+      r.requested++;
+      continue;
+    }
+    store.push({ pubkey: f.userid, userid: f.userid, address: f.address, nospam: f.nospam, name: f.name, description: "", hello: "",
+      status: "offline", acceptedAt: now, acceptProof: "local" });
+    r.added++;
+  }
+  if (r.added) {
+    const tmp = `${P("peer.save.friends.json")}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
+    renameSync(tmp, P("peer.save.friends.json"));
+  }
+  if (lines.length) {
+    // A home that never ran the outbox skips lines older than its first start: pin the cursor
+    // before these lines so they are read.
+    const before = rd("outbox.jsonl").split("\n").filter(Boolean).length;
+    if (!existsSync(P(".outbox.state.json"))) writeFileSync(P(".outbox.state.json"), JSON.stringify({ cursor: before, queue: [] }));
+    appendFileSync(P("outbox.jsonl"), lines.map((l) => JSON.stringify(l) + "\n").join(""));
+  }
+  return r;
+}
+const ONE_COPY_WARNING =
+  "Only one copy of an identity may run at a time. Close it in the Beagle web app (the browser tab) and anywhere else\n" +
+  "before you start it here: two live copies split its messages and live delivery to its friends breaks.";
+function reportFriends(r, total) {
+  if (!total) return;
+  const parts = [];
+  if (r.added) parts.push(`${r.added} added as friends`);
+  if (r.requested) parts.push(`${r.requested} pending request(s) queued again`);
+  if (r.kept) parts.push(`${r.kept} already here`);
+  if (r.skipped) parts.push(`${r.skipped} pending without an address, skipped (send them a request yourself)`);
+  console.log(`friends  ${total} in the key file: ${parts.join(", ")}`);
 }
 async function idOf(publicKeyHex) {
   const { carrierAddressFromPublicKey, carrierIdFromPublicKey } = await import("@decentnetwork/peer");
@@ -218,12 +301,25 @@ async function importKey(args) {
   let key;
   try { key = await readKeyFile(o._[0]); } catch (e) { console.error(e.message); process.exit(1); }
   const { userid, address } = await idOf(key.publicKey);
+  console.log(`WARNING: ${ONE_COPY_WARNING}`);
+  const hello = "Re-adding you: this identity moved to the command line (mesh import).";
   const save = P("peer.save");
   if (existsSync(save)) {
     let cur = null;
     try { cur = await readKeyFile(save); } catch { /* unreadable or damaged: different from the import */ }
     if (cur && cur.publicKey === key.publicKey && cur.secretKey === key.secretKey) {
       console.log(`this identity is already installed in ${HOME}\nuserid  ${userid}\naddress ${address}`);
+      let store = []; try { store = JSON.parse(rd("peer.save.friends.json") || "[]"); } catch {}
+      const have = new Set(Array.isArray(store) ? store.map((x) => x?.pubkey) : []);
+      if (key.friends.some((f) => !have.has(f.userid))) {
+        // The daemon rewrites the friend store from memory: stop it before adding to it.
+        const foreign = foreignDaemon();
+        if (foreign) { console.error(`${key.friends.length} friend(s) in the key file were not added: ${foreignMsg(foreign)}`); process.exit(1); }
+        const wasRunning = !!daemonPid();
+        if (wasRunning) await stop();
+        reportFriends(installFriends(key.friends, hello), key.friends.length);
+        if (wasRunning) console.log("the daemon was stopped to add them; start it with: mesh start");
+      } else reportFriends({ kept: key.friends.length }, key.friends.length);
       return;
     }
     if (!o.force) {
@@ -254,6 +350,7 @@ async function importKey(args) {
   writeFileSync(tmp, `${JSON.stringify({ format: KEY_FORMAT, publicKey: key.publicKey, secretKey: key.secretKey }, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, save);
   console.log(`imported into ${save}\nuserid  ${userid}\naddress ${address}`);
+  reportFriends(installFriends(key.friends, hello), key.friends.length);
   console.log(`${wasRunning ? "the daemon was stopped; " : ""}start it with: mesh start`);
   console.log("If this identity is still open in the Beagle web app (or anywhere else), close it there: two live copies of one ID split its messages.");
 }

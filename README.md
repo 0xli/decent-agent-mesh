@@ -152,13 +152,21 @@ current identity too, import into a new home instead:
 Moving from the web app:
 
 1. In the Beagle web app, download the key file.
-2. `mesh import <keyfile>`, then `mesh start` (and `mesh mcp` in your MCP client).
-3. Close the web app tab that holds this identity. Two live copies of one ID
-   split its messages: each copy gets some, neither gets all.
+2. **Close the web app tab that holds this identity.** Only one copy of an identity
+   may run at a time: two live copies split its messages (each copy gets some,
+   neither gets all) and live delivery to its friends breaks. `mesh import` prints
+   this warning first.
+3. `mesh import <keyfile>`, then `mesh start` (and `mesh mcp` in your MCP client).
 
-The key file holds the key only, not the friend list: after the import `mesh
-friends` starts empty. Keep the file somewhere safe or delete it; anyone with it
-can be you on the network.
+Friends: a key file from the web app (from 2026-12) also carries the friend list,
+as an optional `friends` array of `{userid, address?, name?, pending?}` next to the
+key fields (`format` is unchanged, so older importers read the key and ignore the
+list). `mesh import` puts each accepted friend into the friend store as a friend,
+the same record the peer writes when it accepts a request, and queues a friend
+request again for each one whose request was still pending. Friends already in the
+store are left alone, and importing the same key file again adds only the missing
+ones. An older key file has no list: `mesh friends` then starts empty. Keep the
+file somewhere safe or delete it; anyone with it can be you on the network.
 
 ## From source
 

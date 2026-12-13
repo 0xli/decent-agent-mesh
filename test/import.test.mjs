@@ -7,7 +7,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { carrierIdFromPublicKey } from "@decentnetwork/peer";
+import { carrierAddressFromPublicKey, carrierIdFromPublicKey } from "@decentnetwork/peer";
+import { createOutbox } from "../outbox.mjs";
 
 const MESH = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "mesh");
 const run = (home, args) => spawnSync(process.execPath, [MESH, ...args], { env: { ...process.env, DECENT_PEER_HOME: home }, encoding: "utf8" });
@@ -121,4 +122,75 @@ test("import: stops a running daemon first and says to start it again", async ()
     await exited;
     assert.equal(saved(home).publicKey, k.publicKey);
   } finally { d.kill("SIGKILL"); rmSync(home, { recursive: true, force: true }); }
+});
+
+// Friends as the Beagle web app writes them into the key file (beagle-web src/keyfile-friends.js).
+function friendOf(nospam = 0) {
+  const k = newKey();
+  return { userid: k.userid, address: carrierAddressFromPublicKey(Buffer.from(k.publicKey, "hex"), nospam), address0: carrierAddressFromPublicKey(Buffer.from(k.publicKey, "hex"), 0) };
+}
+const store = (home) => JSON.parse(readFileSync(join(home, "peer.save.friends.json"), "utf8"));
+
+test("import: a key file's friends come along: accepted ones as friend records, pending ones as friend requests", async () => {
+  const home = mkdtempSync(join(tmpdir(), "mesh-import-"));
+  try {
+    const k = newKey();
+    const group = friendOf(4219816487), phone = friendOf(), asked = friendOf(77), unknown = friendOf(), other = friendOf(5);
+    const friends = [
+      { userid: group.userid, address: group.address, name: "work group" },
+      { userid: phone.userid, name: "phone" },                       // accepted, no address: default address, nospam 0
+      { userid: asked.userid, address: asked.address, pending: true },
+      { userid: unknown.userid, pending: true },                     // pending without an address: cannot be asked
+      { userid: phone.userid, name: "duplicate" },
+      { userid: "0OIl-not-base58" }, null, "junk",
+      { userid: other.userid, address: group.address },              // address of someone else: dropped, friend kept
+    ];
+    writeFileSync(join(home, "k.json"), JSON.stringify({ format: FORMAT, publicKey: k.publicKey, secretKey: k.secretKey, friends }));
+    const r = run(home, ["import", join(home, "k.json")]);
+    assert.equal(r.status, 0, r.stderr); noSecret(r, k);
+    assert.match(r.stdout, /^WARNING: Only one copy of an identity may run at a time\. Close it in the Beagle web app/m);
+    assert.match(r.stdout, /friends  5 in the key file: 3 added as friends, 1 pending request\(s\) queued again, 1 pending without an address, skipped/);
+    assert.deepEqual(saved(home), { format: FORMAT, publicKey: k.publicKey, secretKey: k.secretKey }, "peer.save keeps only the key");
+
+    const recs = store(home);
+    assert.deepEqual(recs.map((x) => x.userid), [group.userid, phone.userid, other.userid]);
+    const g = recs[0];
+    assert.deepEqual({ pubkey: g.pubkey, address: g.address, nospam: g.nospam, name: g.name, status: g.status, acceptProof: g.acceptProof },
+      { pubkey: group.userid, address: group.address, nospam: 4219816487, name: "work group", status: "offline", acceptProof: "local" });
+    assert.ok(g.acceptedAt > 0);
+    assert.equal(recs[1].address, phone.address0); assert.equal(recs[1].nospam, 0);
+    assert.equal(recs[2].address, other.address0, "an address that is not theirs is replaced by their default address");
+    assert.equal(statSync(join(home, "peer.save.friends.json")).mode & 0o777, 0o600);
+
+    // The pending one is a friend line the daemon's outbox picks up on its first start.
+    const lines = readFileSync(join(home, "outbox.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    assert.deepEqual(lines.map((l) => [l.type, l.to]), [["friend", asked.address]]);
+    const calls = [];
+    const ob = createOutbox({ peer: { friends: () => [], sendFriendRequest: async (to, hello) => { calls.push({ to, hello }); } }, home, hasExpress: false, tickMs: 20 });
+    ob.tick();
+    for (let i = 0; i < 100 && !calls.length; i++) await new Promise((res) => setTimeout(res, 10));
+    await new Promise((res) => setTimeout(res, 200)); // let it write its receipt and state before the home goes
+    ob.stop();
+    assert.equal(calls.length, 1); assert.equal(calls[0].to, asked.address); assert.match(calls[0].hello, /moved to the command line/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("import: the same identity again adds only the friends it does not have yet; a key file without friends adds none", () => {
+  const home = mkdtempSync(join(tmpdir(), "mesh-import-"));
+  try {
+    const k = newKey(), a = friendOf(), b = friendOf();
+    const file = (friends) => { writeFileSync(join(home, "k.json"), JSON.stringify({ format: FORMAT, publicKey: k.publicKey, secretKey: k.secretKey, ...(friends ? { friends } : {}) })); return join(home, "k.json"); };
+    let r = run(home, ["import", file()]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(join(home, "peer.save.friends.json")), "no friends field: no friend store written");
+    assert.doesNotMatch(r.stdout, /friends  /);
+    r = run(home, ["import", file([{ userid: a.userid, address: a.address }])]);
+    assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /already installed/); assert.match(r.stdout, /1 added as friends/);
+    r = run(home, ["import", file([{ userid: a.userid, address: a.address }, { userid: b.userid }])]);
+    assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /1 added as friends, 1 already here/);
+    assert.deepEqual(store(home).map((x) => x.userid), [a.userid, b.userid]);
+    r = run(home, ["import", file([{ userid: a.userid }])]);
+    assert.match(r.stdout, /friends  1 in the key file: 1 already here/);
+    assert.equal(store(home).length, 2);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
