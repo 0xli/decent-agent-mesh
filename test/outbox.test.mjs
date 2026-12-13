@@ -38,7 +38,7 @@ function fakePeer(friends, impl = {}) {
     friends: () => friends.map((f) => ({ ...f })),
     sendTextUntilAck: (to, text, o) => rec("untilAck", { to, text, deliveryId: o?.deliveryId }, () => (impl.untilAck ?? (async () => ({ deliveryId: o?.deliveryId })))(to, text, o)),
     sendTextViaExpress: (to, text, o) => rec("express", { to, text, deliveryId: o?.deliveryId }, () => (impl.express ?? (async () => ({ delivery: "offline" })))(to, text, o)),
-    sendText: (to, text) => rec("sendText", { to, text }, () => (impl.sendText ?? (async () => ({ delivery: "acked" })))(to, text)),
+    sendText: (to, text, o) => rec("sendText", { to, text, deliveryId: o?.deliveryId }, () => (impl.sendText ?? (async () => ({ delivery: "acked" })))(to, text, o)),
     sendFriendRequest: (to, hello) => rec("friend", { to, hello }, () => (impl.friend ?? (async () => {}))(to, hello)),
     acceptFriendRequest: (to) => rec("accept", { to }, () => (impl.accept ?? (async () => {}))(to)),
   };
@@ -156,9 +156,10 @@ test("a line waiting only for its confirmation does not hold the next line to th
   ob.start(); h.put(...["one", "two", "three"].map((text) => ({ type: "send", to: B, text })));
   await until(() => h.sent().length === 3, 4000);
   await sleep(100); ob.stop();
-  const starts = peer.calls.map((c) => c.at - peer.calls[0].at);
+  const live = peer.calls.filter((c) => c.fn === "sendText");
+  const starts = live.map((c) => c.at - live[0].at);
   console.log(`    3 lines to one friend, 800 ms each: started at ${starts.join(", ")} ms`);
-  assert.deepEqual(peer.calls.map((c) => c.text), ["one", "two", "three"]);
+  assert.deepEqual(live.map((c) => c.text), ["one", "two", "three"]);
   assert.ok(starts[1] >= 90 && starts[2] < 800, `pipelined: ${starts}`);
   assert.deepEqual(h.sent().map((r) => r.attempts), [1, 1, 1]);
   h.done();
@@ -243,14 +244,57 @@ test("a friend marked online without acceptedAt (an SDK quirk) still gets Expres
   h.done();
 });
 
-test("a phone (legacy peer) uses sendText; 'accepted' is final, never resent", async () => {
+test("a phone (legacy peer) uses sendText; with no ACK it is unconfirmed and a copy goes to Express once", async () => {
   const h = home();
   const peer = fakePeer([{ pubkey: B, status: "online", acceptedAt: 1 }], { sendText: async () => ({ delivery: "accepted" }) });
   const ob = createOutbox({ peer, home: h.dir, hasExpress: true, ...fast });
   ob.start(); h.put({ type: "send", to: B, text: "hi phone" });
-  await until(() => h.sent().length === 1); await sleep(200); ob.stop();
+  await until(() => h.sent().length === 1); await sleep(300); ob.stop();
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["sendText", "express"], "live once, then one Express copy, never a second live send");
+  const [live, copy] = peer.calls;
+  assert.ok(live.deliveryId, "the live send carries the line's deliveryId");
+  assert.equal(copy.deliveryId, live.deliveryId, "the Express copy reuses it");
+  assert.equal(copy.text, "hi phone");
+  assert.deepEqual({ delivery: h.sent()[0].delivery, attempts: h.sent()[0].attempts, deliveryId: h.sent()[0].deliveryId },
+    { delivery: "unconfirmed+offline", attempts: 1, deliveryId: live.deliveryId });
+  h.done();
+});
+
+test("an acked or offline legacy send gets no Express copy", async () => {
+  const h = home();
+  const out = ["acked", "offline"];
+  const peer = fakePeer([{ pubkey: B, status: "online", acceptedAt: 1 }], { sendText: async () => ({ delivery: out.shift() }) });
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: true, ...fast });
+  ob.start(); h.put({ type: "send", to: B, text: "one" }, { type: "send", to: B, text: "two" });
+  await until(() => h.sent().length === 2); await sleep(200); ob.stop();
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["sendText", "sendText"]);
+  assert.deepEqual(h.sent().map((r) => r.delivery), ["acked", "offline"]);
+  h.done();
+});
+
+test("no ACK and no Express node: unconfirmed, not retried", async () => {
+  const h = home();
+  const peer = fakePeer([{ pubkey: B, status: "online", acceptedAt: 1 }], { sendText: async () => ({ delivery: "accepted" }) });
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: false, ...fast });
+  ob.start(); h.put({ type: "send", to: B, text: "no mailbox" });
+  await until(() => h.sent().length === 1); await sleep(300); ob.stop();
   assert.deepEqual(peer.calls.map((c) => c.fn), ["sendText"]);
-  assert.equal(h.sent()[0].delivery, "accepted");
+  assert.equal(h.sent()[0].delivery, "unconfirmed");
+  h.done();
+});
+
+test("no ACK and the Express copy fails: unconfirmed, and the live copy is not sent again", async () => {
+  const h = home();
+  const peer = fakePeer([{ pubkey: B, status: "online", acceptedAt: 1 }], {
+    sendText: async () => ({ delivery: "accepted" }),
+    express: async () => { throw new Error("express node unreachable"); },
+  });
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: true, ...fast });
+  ob.start(); h.put({ type: "send", to: B, text: "flaky mailbox" });
+  await until(() => h.sent().length === 1); await sleep(400); ob.stop();
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["sendText", "express"]);
+  assert.equal(h.sent()[0].delivery, "unconfirmed");
+  assert.equal(h.dead().length, 0);
   h.done();
 });
 
@@ -285,4 +329,15 @@ test("a half-written last line waits for its newline", async () => {
   assert.deepEqual(peer.calls.map((c) => c.text), ["whole now"]);
   assert.equal(h.dead().length, 0);
   h.done();
+});
+
+test("mesh status summary counts the last 24 h of sends and flags unconfirmed ones", async () => {
+  const { sentSummary } = await import("../outbox.mjs");
+  const now = Date.parse("2026-12-13T02:00:00Z");
+  const r = (delivery, ts = "2026-12-13T01:00:00Z", type = "send") => JSON.stringify({ ts, type, delivery });
+  const text = [r("acked"), r("acked"), r("offline"), r("unconfirmed+offline"), r("unconfirmed"), r("accepted"),
+    r("acked", "2026-12-11T01:00:00Z"), r("dispatched", undefined, "friend"), "not json", ""].join("\n");
+  assert.equal(sentSummary(text, now), "6 text(s) in 24 h: 2 acked, 1 offline (on Express), 3 UNCONFIRMED (1 with a copy on Express)");
+  assert.equal(sentSummary("", now), "");
+  assert.equal(sentSummary(undefined, now), "");
 });

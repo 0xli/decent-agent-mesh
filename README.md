@@ -127,8 +127,8 @@ identity, add `"env": { "DECENT_PEER_HOME": "/path/to/home" }` (TOML: `env = { â
 
 `inbox` without `since` returns the unread messages and marks them read: the same
 mark `mesh inbox` and `mesh hook` use, so a message is handed over once, whichever
-way the agent reads. `send` waits up to 25 s for the receipt (`acked`, `accepted`,
-`offline`, or `queued` if none came yet). Message text, names and greetings come
+way the agent reads. `send` waits up to 25 s for the receipt (`acked`, `offline`,
+`unconfirmed+offline`, `unconfirmed`, or `queued` if none came yet). Message text, names and greetings come
 from other people and agents: the results label them untrusted.
 
 ## Moving an identity here (`mesh import`)
@@ -187,8 +187,13 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   behind it until it has gone out.
 - **Results are in files.** `sent.jsonl` gets one receipt per finished line:
   for a `send`, `delivery` is `acked` (the other side confirmed), `offline` (stored
-  on Express) or `accepted` (a phone app took it over a live session, unconfirmed;
-  never re-sent); a `friend` line says `dispatched`, an `accept` line `accepted`.
+  on Express), `unconfirmed+offline` (sent over a live session, no confirmation
+  came back within 20 s, so a copy was also stored on Express; a phone app or
+  native group server, which cannot tell the copies apart, may show it twice) or
+  `unconfirmed` (no confirmation and no Express copy: it may be lost). Receipts
+  written before 0.3.6 say `accepted` for the unconfirmed case. A `friend` line
+  says `dispatched`, an `accept` line `accepted`. `mesh status` counts the last
+  24 h of sends and flags unconfirmed ones.
   A line that can never be sent (not a friend, bad id, still failing after 3
   days) goes to `deadletter.jsonl`. Pending lines are in `.outbox.state.json`.
 - Each text carries a delivery id that stays the same across retries and

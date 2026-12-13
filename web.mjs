@@ -268,7 +268,12 @@ function beagleMsg(m) {
   const o = { id: `o${m.line}`, ts: msNum(m.ts), dir: "out", text: m.text };
   if (m.state === "pending" || m.state === "unknown") o.status = "queued";
   else if (m.state === "failed") { o.status = "failed"; o.error = m.error; }
-  else { o.status = "sent"; o.via = m.state === "offline" ? "offline" : "online"; o.confirmed = m.state === "acked" || m.state === "offline"; }
+  else {
+    // unconfirmed / unconfirmed+offline: went live with no ACK (and maybe a copy on Express). Not confirmed.
+    o.status = "sent"; o.via = m.state === "offline" || m.state === "unconfirmed+offline" ? "offline" : "online";
+    o.confirmed = m.state === "acked" || m.state === "offline";
+    if (m.state === "unconfirmed" || m.state === "unconfirmed+offline" || m.state === "accepted") o.unconfirmed = true;
+  }
   return o;
 }
 

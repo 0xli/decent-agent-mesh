@@ -140,7 +140,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
       },
     },
     send: {
-      description: "Send a text message to a friend (a userid from `friends`; a group's userid posts to that group). Long text is split into numbered parts. Returns the delivery per part: acked = the friend's client confirmed it; accepted = handed to a live session (older clients don't confirm); offline = stored in the offline mailbox for when they come back; queued = no receipt within 25 s (still being sent).",
+      description: "Send a text message to a friend (a userid from `friends`; a group's userid posts to that group). Long text is split into numbered parts. Returns the delivery per part: acked = the friend's client confirmed it; offline = stored in the offline mailbox for when they come back; unconfirmed+offline = sent live but no confirmation came back, so a copy was also stored in the offline mailbox (an older client may show it twice); unconfirmed = sent live, not confirmed, and no mailbox copy could be stored (it may be lost); queued = no receipt within 25 s (still being sent).",
       write: true,
       inputSchema: { type: "object", required: ["to", "text"], properties: {
         to: { type: "string", description: "friend's userid" }, text: { type: "string" } }, additionalProperties: false },

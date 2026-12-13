@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
+import { sentSummary } from "./outbox.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -286,6 +287,8 @@ switch (cmd) {
     let fr = []; try { fr = JSON.parse(rd("friends.json") || "[]"); } catch {}
     const on = fr.filter((f) => f.status === "online").length, req = fr.filter((f) => f.status === "requested").length;
     console.log(`friends  ${fr.length - req} (${on} online)${req ? `, ${req} request(s) sent, not yet accepted` : ""}`);
+    const sent = sentSummary(rd("sent.jsonl"));
+    if (sent) console.log(`sent     ${sent}`);
     console.log(`log      ${P("peerd.log")}`);
     break;
   }

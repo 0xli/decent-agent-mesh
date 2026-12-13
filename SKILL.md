@@ -197,7 +197,9 @@ model is the person on shift, the keypair is the duty station.
   on every tick. A message to a friend whose daemon is down is stored on the
   Express node and collected when it comes back, and it never holds up messages
   to other friends. `sent.jsonl` shows what became of each line (`acked`,
-  `offline` = stored on Express, `accepted`, `dispatched`); lines that can never
+  `offline` = stored on Express, `unconfirmed+offline` = sent live with no
+  confirmation, copy stored on Express, `unconfirmed` = no confirmation and no
+  copy, `dispatched`); `mesh status` counts unconfirmed sends. Lines that can never
   be sent go to `deadletter.jsonl`. Run one daemon per identity.
 
 ## Files in this skill
