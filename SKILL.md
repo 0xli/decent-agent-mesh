@@ -194,7 +194,7 @@ model is the person on shift, the keypair is the duty station.
   heartbeat age), not just the presence of the file.
 - One daemon per identity: `peerd` refuses to start a second copy on the same
   `DECENT_PEER_HOME` (`peerd.pid`).
-- Requires `@decentnetwork/peer` ≥ 0.1.174.
+- Requires `@decentnetwork/peer` ^0.1.194. When that package is published, publish agent-mesh in the same pass (see README Requirements).
 - Each outbox line is sent once; a failed attempt is retried with back-off, not
   on every tick. A message to a friend whose daemon is down is stored on the
   Express node and collected when it comes back, and it never holds up messages
