@@ -60,7 +60,8 @@ the agent at the end of every turn (`"command": "mesh hook"` in `settings.json`)
 
 `mesh stop`, `mesh restart` and `mesh log` manage the daemon; `mesh daemon` runs
 it in the foreground for pm2 / systemd / launchd. State lives in `~/.decent-peer`
-(`DECENT_PEER_HOME` for another identity; one daemon per identity).
+(`DECENT_PEER_HOME` for another identity; one daemon per identity, or many
+identities in one process with a [mesh host](#many-identities-in-one-process-mesh-host)).
 
 ## Profile
 
@@ -168,6 +169,39 @@ store are left alone, and importing the same key file again adds only the missin
 ones. An older key file has no list: `mesh friends` then starts empty. Keep the
 file somewhere safe or delete it; anyone with it can be you on the network.
 
+## Many identities in one process (`mesh host`)
+
+A machine that runs many agents (product agents, hosted agents) does not need one
+daemon per identity. A mesh host is one process that runs every identity listed in
+its folder (`~/.decent-mesh-host`, or `--host <dir>` / `MESH_HOST_DIR`):
+
+```bash
+mesh host add support                      # home ~/.decent-mesh-host/ids/support
+mesh host add sales --home ~/agents/sales  # or any folder, e.g. an existing identity
+mesh host start                            # one process, every identity it lists
+mesh host list                             # name, state, joined, userid, home
+mesh --id sales status                     # any command, for one identity
+mesh --id sales send <userid> "hi"
+mesh --id sales stop                       # stops sales only; the others keep running
+mesh --id sales start
+mesh host stop                             # stops the host and every identity in it
+```
+
+Each identity keeps its own folder, exactly as with its own daemon: keypair,
+friends, `allow.txt` (auto-accept is per identity), inbox/outbox, profile,
+`config.json` and `peerd.log`. `DECENT_PEER_HOME=<that folder> mesh ...` works too:
+start, stop and restart go through the host. An identity added while the host runs
+starts within a second; `mesh host remove <name>` stops it and keeps its files.
+
+An uncaught error is traced to the identity that threw it: that identity alone is
+stopped and started again (back-off 5 s, doubling to 5 min), and so is one that
+cannot start (a damaged key file, say); the others are not touched. What the
+identities still share is the process: its memory and its event loop. The same
+home never runs twice: the host takes a lock in it (`peerd.host`), which a
+one-identity `peerd` and other hosts respect, as a host respects `peerd.pid`.
+`mesh host daemon` runs the host in the foreground for pm2 / systemd / launchd.
+Nothing on the wire changes: each identity is its own peer with its own keypair.
+
 ## From source
 
 ```bash
@@ -247,8 +281,9 @@ learned: [docs/RESTRICTED-NETWORKS.md](docs/RESTRICTED-NETWORKS.md).
 ## Tests
 
 ```bash
-npm test               # outbox pump, profile, web view, CLI, import, MCP (no network, ~10 s)
+npm test               # outbox pump, profile, web view, CLI, import, MCP, host (no network, ~10 s)
 npm run test:live      # three throwaway daemons on the live network (~5 min)
+npm run test:host      # three throwaway identities in one mesh host, live (~4 min)
 npm run test:tcp-only  # a no-UDP daemon (tcpOnlyBootstrap) and a normal one (~2 min)
 MESH_TEST_TCP=no33445 npm run test:tcp-only  # the same with port 33445 blocked (relays on 3389)
 MESH_TEST_TCP=443only npm run test:tcp-only  # TCP on 443 only: no relay there, must stay joined false

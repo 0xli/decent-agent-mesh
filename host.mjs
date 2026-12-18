@@ -1,0 +1,240 @@
+#!/usr/bin/env node
+// host.mjs — one process, many identities. Each identity is a home folder with
+// its own keypair, friends, allow.txt, inbox/outbox, profile and config, run by
+// the same code as the one-identity daemon (node.mjs), each with its own Peer
+// (own UDP socket, relays and friend store).
+//
+// Host folder (MESH_HOST_DIR, default ~/.decent-mesh-host):
+//   identities.json -> what should run, written by `mesh host add|remove` and
+//                      `mesh --id <name> start|stop`:
+//                      {"identities": {"<name>": {"home": "<dir>", "enabled": true, "web": <port>?}}}
+//                      Read every second; changes apply live (an identity starts or stops
+//                      alone, the others are not touched).
+//   host.json       <- what runs: {pid, dir, ts, identities: {<name>: {home, state, userid, ...}}}
+//   host.pid        <- pid of the host (one host per folder)
+//   host.log        <- every identity's log lines, prefixed [name] (`mesh host start` sends stdout here)
+// In each hosted home:
+//   peerd.host      <- {pid, host, name} while this host runs it: the one-identity daemon and
+//                      other hosts refuse the home, as they refuse a live peerd.pid
+//   hosted.json     <- {host, name}: the home belongs to this host, so `mesh` with
+//                      DECENT_PEER_HOME=<home> stops/starts it here, not with a signal
+//   peerd.log       <- this identity's own log lines
+//   status.json     <- as from peerd, with "host": {pid, dir, name} instead of "pid"
+//
+// Isolation: every identity runs in its own AsyncLocalStorage context, so an
+// uncaught error is traced to the identity whose callback threw. That identity
+// alone is stopped and started again (back-off 5 s doubling to 5 min); the rest
+// keep running. An error no identity can be named for is logged, not fatal.
+// What is still shared: the event loop (a blocking identity delays all) and the
+// memory of the process.
+//
+// No packet, packet ID or friend rule changes here: each identity keeps its own
+// keypair and auto-accepts only its own allow.txt.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { alive, createNode, homeHolder, loadSdk } from "./node.mjs";
+
+export const DEFAULT_HOST_DIR = join(homedir(), ".decent-mesh-host");
+const HOST = resolve(process.env.MESH_HOST_DIR || DEFAULT_HOST_DIR);
+const H = (f) => join(HOST, f);
+const now = () => new Date().toISOString();
+const say = (m) => console.log(`[${now()}] host: ${m}`);
+const writeJson = (path, o) => { const tmp = `${path}.tmp-${process.pid}`; writeFileSync(tmp, JSON.stringify(o, null, 2)); renameSync(tmp, path); };
+
+mkdirSync(HOST, { recursive: true, mode: 0o700 });
+// One host per folder.
+try {
+  const other = Number(readFileSync(H("host.pid"), "utf8"));
+  if (other && other !== process.pid && alive(other)) { console.error(`a mesh host is already running for ${HOST} (pid ${other}); not starting a second one`); process.exit(3); }
+} catch { /* no pid file */ }
+writeFileSync(H("host.pid"), String(process.pid));
+process.on("exit", (code) => {
+  try { if (Number(readFileSync(H("host.pid"), "utf8")) === process.pid) unlinkSync(H("host.pid")); } catch {}
+  try { say(`process exit code=${code}`); } catch {}
+});
+
+const als = new AsyncLocalStorage();
+/** name -> {name, home, gen, node, state, error, restarts, streak, retryAt, since, pub, busy} */
+const recs = new Map();
+const HOSTED = (name) => ({ pid: process.pid, dir: HOST, name });
+
+function identityLog(name, home) {
+  return (m) => {
+    const line = `[${now()}] ${m}`;
+    try { appendFileSync(join(home, "peerd.log"), line + "\n"); } catch {}
+    console.log(`[${now()}] [${name}] ${m}`);
+  };
+}
+
+let lastCfg = {};
+let cfgWarned = null;
+function readConfig() {
+  try {
+    if (!existsSync(H("identities.json"))) return (lastCfg = {});
+    const c = JSON.parse(readFileSync(H("identities.json"), "utf8"));
+    const ids = c && typeof c.identities === "object" && c.identities ? c.identities : {};
+    cfgWarned = null;
+    return (lastCfg = ids);
+  } catch (e) {
+    // A half-written or broken file: keep what was read last, say so once.
+    if (cfgWarned !== e.message) { say(`identities.json unreadable (${e.message}); keeping the last good list`); cfgWarned = e.message; }
+    return lastCfg;
+  }
+}
+
+const realHome = (h) => { try { return realpathSync(h); } catch { return resolve(h); } };
+const publicKeyOf = (home) => { try { return JSON.parse(readFileSync(join(home, "peer.save"), "utf8")).publicKey?.toLowerCase() ?? null; } catch { return null; } };
+const releaseLock = (home) => { try { if (JSON.parse(readFileSync(join(home, "peerd.host"), "utf8")).pid === process.pid) unlinkSync(join(home, "peerd.host")); } catch {} };
+
+function hold(rec, why, ms) {
+  if (rec.error !== why) identityLog(rec.name, rec.home)(`not started: ${why}`);
+  rec.state = "blocked"; rec.error = why; rec.retryAt = Date.now() + ms;
+}
+
+function launch(rec, entry) {
+  const home = realHome(resolve(HOST, entry.home));
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  rec.home = home;
+  // The same identity must never run twice in this process: same folder, or the same keypair in two folders.
+  for (const o of recs.values()) {
+    if (o === rec || !o.node) continue;
+    if (o.home === home) return hold(rec, `same home as identity "${o.name}" (${home})`, 30_000);
+    const pk = publicKeyOf(home);
+    if (pk && o.pub === pk) return hold(rec, `same keypair as identity "${o.name}" (${o.home})`, 30_000);
+  }
+  const holder = homeHolder(home);
+  if (holder) return hold(rec, holder, 30_000);
+  writeJson(join(home, "peerd.host"), { pid: process.pid, host: HOST, name: rec.name, ts: now() });
+  writeJson(join(home, "hosted.json"), { host: HOST, name: rec.name });
+  const gen = ++rec.gen;
+  const log = identityLog(rec.name, home);
+  rec.pub = publicKeyOf(home);
+  rec.node = createNode({ home, name: entry.agentName || rec.name, log, webPort: entry.web || null, hosted: HOSTED(rec.name) });
+  rec.state = "starting"; rec.error = null; rec.since = now();
+  log(`starting (hosted by ${HOST}, pid ${process.pid})`);
+  als.run({ name: rec.name, gen }, () => {
+    rec.node.start().then(() => {
+      if (gen !== rec.gen || !rec.node || rec.node.stopped) return;
+      rec.pub = publicKeyOf(home);
+      rec.state = "running"; rec.streak = 0;
+      // Test hook (like peer's DECENT_FAULT_*): one uncaught error in this identity's context.
+      if (process.env.DECENT_FAULT_HOST_THROW === rec.name && gen === 1) setTimeout(() => { throw new Error(`fault injection: DECENT_FAULT_HOST_THROW=${rec.name}`); }, 1000);
+    }, (err) => crash(rec, gen, err));
+  });
+}
+
+async function crash(rec, gen, err) {
+  if (!rec || gen !== rec.gen || !rec.node) { say(`late error from a stopped run of "${rec?.name}": ${err?.stack ?? err}`); return; }
+  const log = identityLog(rec.name, rec.home);
+  const node = rec.node;
+  rec.streak++; rec.restarts++;
+  const wait = Math.min(5000 * 2 ** (rec.streak - 1), 300_000);
+  log(`CRASH (this identity only; ${recs.size - 1} other(s) not affected): ${err?.stack ?? err}`);
+  log(`restarting in ${wait / 1000} s`);
+  rec.state = "failed"; rec.error = String(err?.message ?? err).split("\n")[0]; rec.retryAt = Date.now() + wait;
+  rec.gen++; rec.busy = true;
+  try { await node.stop(); } catch {}
+  releaseLock(rec.home);
+  rec.node = null; rec.busy = false;
+}
+
+async function stopRec(rec, why) {
+  if (!rec.node || rec.busy) return;
+  const node = rec.node;
+  rec.busy = true; rec.gen++;
+  rec.state = "stopping";
+  identityLog(rec.name, rec.home)(`stopping (${why})`);
+  try { await node.stop(); } catch {}
+  releaseLock(rec.home);
+  rec.node = null; rec.busy = false;
+  rec.state = "stopped"; rec.error = null; rec.since = now();
+  identityLog(rec.name, rec.home)("stopped");
+}
+
+const VALID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+let shuttingDown = false;
+function reconcile() {
+  if (shuttingDown) return;
+  const cfg = readConfig();
+  for (const [name, rec] of recs) {
+    const e = cfg[name];
+    const want = e && e.enabled !== false && typeof e.home === "string";
+    if (rec.node && (!want || realHome(resolve(HOST, e.home)) !== rec.home)) stopRec(rec, !e ? "removed from identities.json" : !want ? "disabled" : "home changed");
+    if (!e && !rec.node && !rec.busy) recs.delete(name);
+  }
+  for (const [name, e] of Object.entries(cfg)) {
+    if (!VALID.test(name)) continue;
+    let rec = recs.get(name);
+    if (!rec) {
+      rec = { name, home: typeof e?.home === "string" ? realHome(resolve(HOST, e.home)) : null, gen: 0, node: null, state: "stopped", error: null, restarts: 0, streak: 0, retryAt: 0, since: now(), pub: null, busy: false };
+      recs.set(name, rec);
+    }
+    if (!e || typeof e.home !== "string") { rec.state = "blocked"; rec.error = "no home in identities.json"; continue; }
+    if (e.enabled === false) { if (!rec.node && !rec.busy && rec.state !== "stopped") { rec.state = "stopped"; rec.error = null; } continue; }
+    if (rec.node || rec.busy) continue;
+    if ((rec.state === "failed" || rec.state === "blocked") && Date.now() < rec.retryAt) continue;
+    try { launch(rec, e); } catch (err) { hold(rec, `cannot start: ${err?.message ?? err}`, 30_000); }
+  }
+  writeHostStatus();
+}
+
+let lastWritten = "", lastWriteAt = 0;
+function writeHostStatus(force = false) {
+  const ids = {};
+  for (const [name, r] of recs) {
+    ids[name] = { home: r.home, state: r.state, userid: r.node?.userid() ?? null, address: r.node?.address() ?? null,
+      joined: r.node?.joined ?? false, restarts: r.restarts, since: r.since,
+      ...(r.error ? { error: r.error } : {}), ...(r.state === "failed" || r.state === "blocked" ? { retryAt: new Date(r.retryAt).toISOString() } : {}) };
+  }
+  const body = JSON.stringify(ids);
+  if (!force && body === lastWritten && Date.now() - lastWriteAt < 10_000) return;
+  lastWritten = body; lastWriteAt = Date.now();
+  try { writeJson(H("host.json"), { pid: shuttingDown ? null : process.pid, dir: HOST, ts: now(), identities: ids }); } catch {}
+}
+
+// Uncaught errors: named by the identity whose callback threw. UDP send errors on a host with no
+// UDP egress are harmless (the TCP relays carry the traffic), as in peerd.
+const UDP_SEND_ERRORS = new Set(["ENETUNREACH", "EPERM", "EACCES", "ENETDOWN", "EHOSTUNREACH"]);
+let udpSendErrors = 0;
+process.on("uncaughtException", (e) => {
+  if (e?.syscall === "send" && UDP_SEND_ERRORS.has(e?.code)) {
+    if (udpSendErrors++ % 100 === 0) say(`udp send failed (${e.code}); ignored, ${udpSendErrors} so far — no UDP egress? see tcpOnlyBootstrap`);
+    return;
+  }
+  const ctx = als.getStore();
+  const rec = ctx && recs.get(ctx.name);
+  if (rec) { crash(rec, ctx.gen, e); return; }
+  say(`uncaughtException (no identity to blame; every identity keeps running): ${e?.stack ?? e}`);
+});
+process.on("unhandledRejection", (e) => {
+  const ctx = als.getStore();
+  const line = `unhandledRejection: ${e?.message ?? e}`;
+  if (ctx && recs.get(ctx.name)?.home) identityLog(ctx.name, recs.get(ctx.name).home)(line); else say(line);
+});
+
+const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearInterval(tick);
+  say(`stopping ${[...recs.values()].filter((r) => r.node).length} identit(ies)`);
+  await Promise.all([...recs.values()].map(async (r) => {
+    const node = r.node;
+    if (!node) return;
+    r.gen++;
+    try { await node.stop(); } catch {}
+    releaseLock(r.home);
+    r.node = null; r.state = "stopped";
+    identityLog(r.name, r.home)("stopped (host stopped)");
+  }));
+  writeHostStatus(true);
+  process.exit(0);
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
+await loadSdk();
+say(`mesh host ${HOST} (pid ${process.pid}); identities from ${H("identities.json")}`);
+reconcile();
+const tick = setInterval(reconcile, 1000);

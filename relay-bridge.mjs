@@ -91,14 +91,23 @@ export function probeViaBridge(bridge, host, port, ms = 6000) {
 }
 
 // Route connections to these relays ("host:port") through the bridges.
+// The hook is per process (net.connect is), so it is put in once; a later call
+// adds its relays with its own bridge list. A relay already routed keeps the
+// bridges it was given first. Several identities in one process (host.mjs)
+// each call this with their own relays; one identity calls it once, as before.
+const routes = new Map(); // "host:port" -> bridges
+let hooked = false;
 export function install(bridges, relays) {
-  const targets = new Set(relays);
+  for (const r of relays) if (!routes.has(r)) routes.set(r, bridges);
+  if (hooked) return;
+  hooked = true;
   const orig = { connect: net.connect, createConnection: net.createConnection };
   const wrap = (fn) => function (...args) {
     const o = typeof args[0] === "object" && args[0] !== null ? args[0] : { port: args[0], host: typeof args[1] === "string" ? args[1] : "localhost" };
     const key = `${o.host}:${Number(o.port)}`;
-    if (!o.path && targets.has(key)) {
-      const s = new BridgeSocket(bridges, o.host, Number(o.port));
+    const via = !o.path && routes.get(key);
+    if (via) {
+      const s = new BridgeSocket(via, o.host, Number(o.port));
       const cb = args.find((a) => typeof a === "function");
       if (cb) s.once("connect", cb);
       return s;

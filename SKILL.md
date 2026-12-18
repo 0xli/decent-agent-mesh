@@ -183,8 +183,11 @@ model is the person on shift, the keypair is the duty station.
   (like shifts sharing a duty phone). Distinguish shifts inside message text if
   needed — never by minting new identities.
 - Subagents/worktrees act under the parent role. No identity.
-- One machine hosting genuinely distinct duties runs one daemon per duty, each
-  with its own keystate directory (`DECENT_PEER_HOME`).
+- One machine hosting genuinely distinct duties runs one identity per duty, each
+  with its own keystate directory (`DECENT_PEER_HOME`): one daemon each, or all of
+  them in one process with `mesh host add <name>` + `mesh host start`, then
+  `mesh --id <name> <command>` (`mesh --id <name> stop` stops that one only;
+  `mesh host list` shows them all).
 
 ## Reliability notes
 
@@ -193,7 +196,7 @@ model is the person on shift, the keypair is the duty station.
   naive check — monitor the status.json `ts` freshness (`mesh status` shows the
   heartbeat age), not just the presence of the file.
 - One daemon per identity: `peerd` refuses to start a second copy on the same
-  `DECENT_PEER_HOME` (`peerd.pid`).
+  `DECENT_PEER_HOME` (`peerd.pid`), or on a home a mesh host runs (`peerd.host`).
 - Requires `@decentnetwork/peer` ^0.1.194. When that package is published, publish agent-mesh in the same pass (see README Requirements).
 - Each outbox line is sent once; a failed attempt is retried with back-off, not
   on every tick. A message to a friend whose daemon is down is stored on the

@@ -27,22 +27,64 @@
 //                                 starts the daemon if it is not running
 //   mesh import <keyfile> [--force] install a decent-peer-tox-keypair-v1 key file (the Beagle web app's
 //                                 "Download key file") as this identity's peer.save
+//
+// Several identities in one process (a mesh host, host.mjs):
+//   mesh host start | stop | daemon | list [--json]
+//   mesh host add <name> [--home <dir>] [--web <port>]   mesh host remove <name>
+//   mesh --id <name> <command>    any command above, for that hosted identity (or MESH_ID=<name>);
+//                                 `mesh --id <name> stop` stops that identity only
+//   --host <dir> / MESH_HOST_DIR  the host folder (default ~/.decent-mesh-host)
+// DECENT_PEER_HOME=<a hosted home> works too: start/stop/restart then go through its host.
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
 import { sentSummary } from "./outbox.mjs";
+import { homeHolder } from "./node.mjs";
 
-const HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
+// Leading global options: --id <name> picks a hosted identity, --host <dir> its host folder.
+const argv = process.argv.slice(2);
+let ID = process.env.MESH_ID || null, HOST_OPT = null;
+while (argv.length) {
+  const m = /^--(id|host)(?:=(.*))?$/.exec(argv[0]);
+  if (!m) break;
+  argv.shift();
+  const v = m[2] ?? argv.shift();
+  if (!v) { console.error(`--${m[1]} needs a value`); process.exit(1); }
+  if (m[1] === "id") ID = v; else HOST_OPT = v;
+}
+const HOST_DIR = resolve(HOST_OPT || process.env.MESH_HOST_DIR || join(homedir(), ".decent-mesh-host"));
+const HF = (f) => join(HOST_DIR, f);
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+// identities.json of a host folder: {"identities": {"<name>": {"home", "enabled", "web"?}}}
+function readHostConfig(dir = HOST_DIR) {
+  try { const c = JSON.parse(readFileSync(join(dir, "identities.json"), "utf8")); return { ...c, identities: c?.identities ?? {} }; }
+  catch (e) {
+    if (e.code === "ENOENT") return { identities: {} };
+    console.error(`${join(dir, "identities.json")} unreadable: ${e.message}`); process.exit(1);
+  }
+}
+function writeHostConfig(c, dir = HOST_DIR) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const f = join(dir, "identities.json"), tmp = `${f}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(c, null, 2) + "\n");
+  renameSync(tmp, f);
+}
+const [cmd, ...a] = argv;
+let HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
+if (ID && cmd !== "host") {
+  const e = readHostConfig().identities[ID];
+  if (!e?.home) { console.error(`no identity "${ID}" in ${HF("identities.json")} (add it: mesh host add ${ID})`); process.exit(1); }
+  HOME = resolve(HOST_DIR, e.home);
+}
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const P = (f) => join(HOME, f);
 const rd = (f) => existsSync(P(f)) ? readFileSync(P(f), "utf8") : "";
 const jsonl = (f) => rd(f).split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 const out = (o) => appendFileSync(P("outbox.jsonl"), JSON.stringify(o) + "\n");
 
-const [cmd, ...a] = process.argv.slice(2);
 const status = () => { try { return JSON.parse(rd("status.json")); } catch { return null; } };
 
 // --flag value / --flag=value / --bool
@@ -69,7 +111,30 @@ const unread = () => {
 const markRead = (all) => writeFileSync(P(".inbox.read"), String(all.length));
 const msgOut = (m) => ({ ts: m.ts, from: m.from, text: m.text, via: m.via ?? "online" });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+// A mesh host running this home writes peerd.host {pid, host, name}.
+const hostLock = () => { try { const l = JSON.parse(rd("peerd.host")); return l?.pid && alive(l.pid) ? l : null; } catch { return null; } };
+const hostPid = (dir) => { try { const n = Number(readFileSync(join(dir, "host.pid"), "utf8")); return n && alive(n) ? n : 0; } catch { return 0; } };
+// This home belongs to a mesh host (hosted.json, and that host still lists it): {host, name, entry}.
+const hosted = () => {
+  let h; try { h = JSON.parse(rd("hosted.json")); } catch { return null; }
+  if (!h?.host || !h?.name) return null;
+  let ids; try { ids = JSON.parse(readFileSync(join(h.host, "identities.json"), "utf8")).identities ?? {}; } catch { return null; }
+  const e = ids[h.name];
+  return e?.home && real(resolve(h.host, e.home)) === real(HOME) ? { host: h.host, name: h.name, entry: e } : null;
+};
+const hostState = (dir, name) => { try { return JSON.parse(readFileSync(join(dir, "host.json"), "utf8")).identities?.[name] ?? null; } catch { return null; } };
+function setEnabled(dir, name, enabled, extra = {}) {
+  const c = readHostConfig(dir);
+  if (!c.identities[name]) return false;
+  c.identities[name] = { ...c.identities[name], enabled, ...extra };
+  writeHostConfig(c, dir);
+  return true;
+}
+// The pid that runs this identity: its own peerd, or the mesh host that runs it (with others).
 const daemonPid = () => {
+  const l = hostLock();
+  if (l) return l.pid;
   const n = Number(rd("peerd.pid"));
   if (n && alive(n)) return n;
   const s = status(); // 0.2+ daemons also record their pid in status.json
@@ -84,7 +149,8 @@ const foreignDaemon = () => {
   if (!s?.online || !s.ts) return null;
   const age = Math.round((Date.now() - Date.parse(s.ts)) / 1000);
   if (!(age >= 0 && age <= FRESH_S)) return null;
-  if (s.pid && !alive(s.pid)) return null;
+  const holder = s.pid ?? s.host?.pid;
+  if (holder && !alive(holder)) return null;
   return { age };
 };
 const foreignMsg = (f) => `a daemon is already running for ${HOME} (heartbeat ${f.age}s ago), but not one this mesh started:\n` +
@@ -101,6 +167,8 @@ const port = (v, dflt) => {
 // Throws when the daemon cannot be started (the CLI prints it and exits 1; `mesh mcp` reports it).
 async function start(args) {
   const o = flags(args, { web: "bool", port: "value" });
+  const h = hosted();
+  if (h) return startHosted(h, o);
   const pid = daemonPid();
   if (pid) { console.log(`already running (pid ${pid}) for ${HOME}`); return; }
   const f = foreignDaemon();
@@ -138,7 +206,35 @@ async function start(args) {
   console.log("joining the network takes 10-60 s; check with: mesh status");
 }
 
+// A hosted identity starts and stops inside its host: identities.json says what should run,
+// and the host (which reads it every second) starts or stops that identity alone.
+async function startHosted(h, o) {
+  const extra = o.web || o.port ? { web: port(o.port, 8770) } : {};
+  setEnabled(h.host, h.name, true, extra);
+  const hp = hostPid(h.host);
+  if (!hp) { console.log(`hosted identity "${h.name}" enabled; its host is not running. Start it with: mesh --host ${h.host} host start`); return; }
+  for (let i = 0; i < 50 && !hostLock(); i++) await sleep(100);
+  const st = hostState(h.host, h.name);
+  if (!hostLock()) throw new Error(`hosted identity "${h.name}" did not start in host pid ${hp}${st?.error ? `: ${st.error}` : ""} (mesh --host ${h.host} host list)`);
+  console.log(`started hosted identity "${h.name}" in host pid ${hp} (${h.host}); home ${HOME}; log ${P("peerd.log")}`);
+  console.log("joining the network takes 10-60 s; check with: mesh status");
+}
+async function stopHosted(h) {
+  setEnabled(h.host, h.name, false);
+  const l = hostLock();
+  if (!l) { console.log(`not running (hosted identity "${h.name}" of ${h.host}); it stays stopped until: mesh --id ${h.name} start`); return true; }
+  for (let i = 0; i < 150 && hostLock(); i++) await sleep(100);
+  if (hostLock()) { console.error(`hosted identity "${h.name}" still running after 15 s; is its host (pid ${l.pid}) responsive? mesh --host ${h.host} host list`); process.exit(1); }
+  console.log(`stopped hosted identity "${h.name}" (its host, pid ${l.pid}, keeps running the others)`);
+  return true;
+}
+
 async function stop() {
+  const h = hosted();
+  if (h) return stopHosted(h);
+  // Never signal a host for one of its identities: that would stop all of them.
+  const l = hostLock();
+  if (l) { console.error(`${HOME} is run by the mesh host at ${l.host} (pid ${l.pid}) as "${l.name}", which no longer lists it here.\nStop it with: mesh --host ${l.host} --id ${l.name} stop`); process.exit(1); }
   const pid = daemonPid();
   const f = !pid && foreignDaemon();
   if (f) { console.error(foreignMsg(f).replace(" before\nmesh start", "").replace(", or two daemons would send every message twice", "")); process.exit(1); }
@@ -355,6 +451,116 @@ async function importKey(args) {
   console.log("If this identity is still open in the Beagle web app (or anywhere else), close it there: two live copies of one ID split its messages.");
 }
 
+// `mesh host ...`: one process (host.mjs) running every identity listed in <host>/identities.json.
+async function hostCmd(args) {
+  const [sub, ...rest] = args;
+  const usage = "usage: mesh [--host <dir>] host start | stop | daemon | list [--json] | add <name> [--home <dir>] [--web <port>] | remove <name>";
+  switch (sub) {
+    case "start": {
+      const hp = hostPid(HOST_DIR);
+      if (hp) { console.log(`host already running (pid ${hp}) for ${HOST_DIR}`); return; }
+      mkdirSync(HOST_DIR, { recursive: true, mode: 0o700 });
+      const env = { ...process.env, MESH_HOST_DIR: HOST_DIR };
+      if ((env.HTTPS_PROXY || env.https_proxy) && env.NODE_USE_ENV_PROXY === undefined) env.NODE_USE_ENV_PROXY = "1";
+      const log = openSync(HF("host.log"), "a");
+      const p = spawn(process.execPath, [join(HERE, "host.mjs")], { cwd: HERE, env, detached: true, stdio: ["ignore", log, log] });
+      p.unref();
+      for (let i = 0; i < 100; i++) {
+        await sleep(100);
+        if (p.exitCode !== null) break;
+        if (hostPid(HOST_DIR) === p.pid) break;
+      }
+      if (p.exitCode !== null || !alive(p.pid)) {
+        console.error(`host exited at start (code ${p.exitCode}); last log lines:\n` + (existsSync(HF("host.log")) ? readFileSync(HF("host.log"), "utf8") : "").trimEnd().split("\n").slice(-15).join("\n"));
+        process.exit(1);
+      }
+      const n = Object.values(readHostConfig().identities).filter((e) => e.enabled !== false).length;
+      console.log(`host started (pid ${p.pid}); ${n} identit${n === 1 ? "y" : "ies"} enabled; folder ${HOST_DIR}; log ${HF("host.log")}`);
+      console.log("list them with: mesh host list");
+      return;
+    }
+    case "stop": {
+      const hp = hostPid(HOST_DIR);
+      if (!hp) { console.log(`host not running (${HOST_DIR})`); return; }
+      process.kill(hp, "SIGTERM");
+      for (let i = 0; i < 200 && alive(hp); i++) await sleep(100);
+      if (alive(hp)) { process.kill(hp, "SIGKILL"); await sleep(300); }
+      console.log(`host stopped (pid ${hp}); every identity it ran is stopped`);
+      return;
+    }
+    case "daemon": {
+      // foreground host (for pm2 / systemd / launchd)
+      process.env.MESH_HOST_DIR = HOST_DIR;
+      await import("./host.mjs");
+      return;
+    }
+    case "list": case "status": {
+      const o = flags(rest, { json: "bool" });
+      const cfg = readHostConfig().identities;
+      const hp = hostPid(HOST_DIR);
+      let live = {}; try { live = hp ? JSON.parse(readFileSync(HF("host.json"), "utf8")).identities ?? {} : {}; } catch {}
+      const rows = Object.entries(cfg).map(([name, e]) => {
+        const home = resolve(HOST_DIR, e.home ?? "");
+        const st = live[name];
+        let userid = st?.userid ?? null;
+        let s = null; try { s = JSON.parse(readFileSync(join(home, "status.json"), "utf8")); } catch {}
+        userid ??= s?.userid ?? null;
+        const state = !hp ? (e.enabled === false ? "disabled" : "host down") : e.enabled === false ? "stopped" : st?.state ?? "pending";
+        return { name, state, joined: !!st?.joined, userid, address: st?.address ?? s?.address ?? null, home, enabled: e.enabled !== false, restarts: st?.restarts ?? 0, ...(st?.error ? { error: st.error } : {}), ...(e.web ? { web: e.web } : {}) };
+      });
+      if (o.json) { console.log(JSON.stringify({ host: HOST_DIR, pid: hp || null, identities: rows }, null, 2)); return; }
+      console.log(`host     ${HOST_DIR}   ${hp ? `running (pid ${hp})` : "not running"}`);
+      if (!rows.length) { console.log("no identities (add one: mesh host add <name>)"); return; }
+      const w = Math.max(4, ...rows.map((r) => r.name.length));
+      console.log(`${"NAME".padEnd(w)}  ${"STATE".padEnd(9)}  JOINED  USERID${" ".repeat(39)}  HOME`);
+      for (const r of rows) {
+        console.log(`${r.name.padEnd(w)}  ${r.state.padEnd(9)}  ${String(r.joined).padEnd(6)}  ${(r.userid ?? "-").padEnd(45)}  ${r.home}${r.restarts ? `  (${r.restarts} restart${r.restarts === 1 ? "" : "s"})` : ""}${r.error ? `  [${r.error}]` : ""}`);
+      }
+      return;
+    }
+    case "add": {
+      const o = flags(rest, { home: "value", web: "value" });
+      const name = o._[0];
+      if (o._.length !== 1 || !ID_RE.test(name)) { console.error(`usage: mesh host add <name> [--home <dir>] [--web <port>]\n<name>: letters, digits, . _ - (up to 63)`); process.exit(1); }
+      const c = readHostConfig();
+      const home = real(resolve(o.home ?? join(HOST_DIR, "ids", name)));
+      if (c.identities[name]) {
+        if (real(resolve(HOST_DIR, c.identities[name].home)) === home) { console.log(`identity "${name}" is already in this host (home ${home})`); return; }
+        console.error(`identity "${name}" is already in this host with home ${resolve(HOST_DIR, c.identities[name].home)}`); process.exit(1);
+      }
+      for (const [n, e] of Object.entries(c.identities)) if (real(resolve(HOST_DIR, e.home)) === home) { console.error(`${home} is already identity "${n}" in this host`); process.exit(1); }
+      let h = null; try { h = JSON.parse(readFileSync(join(home, "hosted.json"), "utf8")); } catch {}
+      if (h?.host && real(h.host) !== real(HOST_DIR) && hostPid(h.host)) { console.error(`${home} belongs to another mesh host (${h.host}, identity "${h.name}"); remove it there first`); process.exit(1); }
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      c.identities[name] = { home, enabled: true, ...(o.web ? { web: port(o.web, 8770) } : {}) };
+      writeHostConfig(c);
+      writeFileSync(join(home, "hosted.json"), JSON.stringify({ host: HOST_DIR, name }, null, 2));
+      console.log(`added identity "${name}" (home ${home})`);
+      const holder = homeHolder(home);
+      if (holder) console.log(`note: ${holder}. The host starts this identity once that daemon is stopped (DECENT_PEER_HOME=${home} mesh stop is now routed to the host, so stop the old daemon with a signal or where it was started).`);
+      const hp = hostPid(HOST_DIR);
+      console.log(hp ? `the host (pid ${hp}) starts it within a second; check with: mesh host list` : "start the host with: mesh host start");
+      return;
+    }
+    case "remove": {
+      const name = rest[0];
+      const c = readHostConfig();
+      if (rest.length !== 1 || !c.identities[name]) { console.error(rest.length !== 1 ? "usage: mesh host remove <name>" : `no identity "${name}" in ${HF("identities.json")}`); process.exit(1); }
+      const home = resolve(HOST_DIR, c.identities[name].home);
+      delete c.identities[name];
+      writeHostConfig(c);
+      const lockPid = () => { try { const l = JSON.parse(readFileSync(join(home, "peerd.host"), "utf8")); return l?.pid && alive(l.pid) ? l.pid : 0; } catch { return 0; } };
+      for (let i = 0; i < 150 && lockPid(); i++) await sleep(100);
+      if (lockPid()) { console.error(`removed from identities.json, but the host has not stopped it yet (pid ${lockPid()})`); process.exit(1); }
+      try { const h = JSON.parse(readFileSync(join(home, "hosted.json"), "utf8")); if (real(h.host) === real(HOST_DIR)) unlinkSync(join(home, "hosted.json")); } catch {}
+      console.log(`removed identity "${name}" from this host; its files stay in ${home} (run it alone with DECENT_PEER_HOME=${home} mesh start)`);
+      return;
+    }
+    default:
+      console.error(usage); process.exit(sub ? 1 : 0);
+  }
+}
+
 switch (cmd) {
   case "import": await importKey(a); break;
   case "mcp": {
@@ -371,7 +577,13 @@ switch (cmd) {
     const pid = daemonPid();
     const s = status();
     const f = !pid && foreignDaemon();
-    console.log(`daemon   ${pid ? `running (pid ${pid})` : f ? "running (started outside this mesh: older copy or pm2; pid not recorded)" : "not running"}   home ${HOME}`);
+    const h = hosted(), l = hostLock();
+    if (h || l) {
+      const name = h?.name ?? l.name, dir = h?.host ?? l.host, st = hostState(dir, name);
+      const hp = hostPid(dir);
+      console.log(`daemon   ${l ? `running, hosted as "${name}" in host pid ${l.pid}` : `not running (hosted identity "${name}"; ${hp ? `host pid ${hp} up, identity ${st?.state ?? "stopped"}${st?.error ? `: ${st.error}` : ""}` : "host not running"})`}   home ${HOME}`);
+      console.log(`host     ${dir}`);
+    } else console.log(`daemon   ${pid ? `running (pid ${pid})` : f ? "running (started outside this mesh: older copy or pm2; pid not recorded)" : "not running"}   home ${HOME}`);
     if (s) {
       const age = s.ts ? Math.round((Date.now() - Date.parse(s.ts)) / 1000) : null;
       console.log(`joined   ${pid || f ? s.joined : false}${age !== null ? `   heartbeat ${age}s ago${age > 120 && pid ? " (STALE: restart with mesh restart)" : ""}` : ""}`);
@@ -527,8 +739,10 @@ switch (cmd) {
     const r = spawnSync(process.execPath, [join(HERE, "tools", "net-probe.mjs"), ...a], { stdio: "inherit" });
     process.exit(r.status ?? 1);
   }
+  case "host": await hostCmd(a); break;
   case "daemon": {
     // foreground daemon (for pm2 / systemd / launchd): same as `node peerd.mjs`
+    { const h = hosted(); if (h) { console.error(`${HOME} belongs to the mesh host at ${h.host} (identity "${h.name}"); run it there (mesh --host ${h.host} host daemon), or remove it from that host first (mesh --host ${h.host} host remove ${h.name})`); process.exit(1); } }
     process.env.DECENT_PEER_HOME = HOME;
     const o = flags(a, { web: "bool", port: "value" });
     if (o.web || o.port) process.env.MESH_WEB_PORT = String(port(o.port, 8770));
@@ -552,6 +766,11 @@ switch (cmd) {
   identity: mesh import <keyfile> [--force]   (install a key file, e.g. from the Beagle web app's
                         "Download key file", as this identity; --force replaces a different one,
                         keeping the old key as peer.save.bak-<time>; prints the userid, never the key)
+  several identities in one process (a mesh host):
+            mesh host start | stop | list [--json] | daemon (foreground)
+            mesh host add <name> [--home <dir>] [--web <port>] | remove <name>
+            mesh --id <name> <command>   (that hosted identity; mesh --id <name> stop stops it alone)
+            host folder: --host <dir> or MESH_HOST_DIR (default ~/.decent-mesh-host)
 home: ${HOME}  (set DECENT_PEER_HOME for another identity)`);
     if (cmd && cmd !== "help" && cmd !== "--help" && cmd !== "-h") process.exit(1);
 }
