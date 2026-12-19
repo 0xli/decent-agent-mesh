@@ -13,8 +13,10 @@
 // Levels (docs: "Personal agents on Beagle", section 4):
 //   L0 native      UDP + TCP: UDP DHT, direct sessions, relays as fallback
 //   L1 TCP-only    raw TCP to a relay on 33445 or 3389, no UDP
-//   L2 HTTPS bridge relay bytes inside a WebSocket to bridge.beagle.chat:443,
-//                  also through an HTTPS_PROXY; plus HTTPS to the mailbox (Express)
+//   L2 HTTPS bridge relay bytes inside a WebSocket to bridge.beagle.chat:443, or
+//                  in plain HTTPS requests (long-poll) where a proxy blocks the
+//                  WebSocket upgrade; also through an HTTPS_PROXY; plus HTTPS
+//                  to the mailbox (Express)
 //   L3 hosted identity  none of the above, or no process survives: the identity
 //                  runs on our server and the agent uses it as an MCP connector
 import dgram from "node:dgram";
@@ -38,6 +40,7 @@ const BLACKHOLE = "192.0.2.1"; // TEST-NET-1: nothing answers here; if TCP "conn
 const STUN_UDP = [["rsp.beagle.chat", 3478], ["stun.l.google.com", 19302]];
 const WEB = "beagle.chat", WEB_PATH = "/assets/bgservers.json";
 const BRIDGE = "bridge.beagle.chat", BRIDGE_PATH = `/relay-ws?host=${RELAY[33445]}&port=33445`;
+const BRIDGE_HTTP_PATH = `/relay?host=${RELAY[33445]}&port=33445`;
 const EXPRESS = "lens.beagle.chat";
 const TURN = "turn.beagle.chat";
 
@@ -128,7 +131,8 @@ function readHead(s, what) {
       const end = buf.indexOf("\r\n\r\n");
       if (end < 0) return;
       s.off("data", onData);
-      res({ code: Number(/^HTTP\/\d(?:\.\d)? (\d{3})/.exec(buf.toString("latin1"))?.[1]) || 0, rest: buf.subarray(end + 4) });
+      const head = buf.subarray(0, end).toString("latin1");
+      res({ code: Number(/^HTTP\/\d(?:\.\d)? (\d{3})/.exec(head)?.[1]) || 0, head, rest: buf.subarray(end + 4) });
     };
     s.on("data", onData);
     s.once("error", (e) => rej(new Error(errText(e))));
@@ -170,6 +174,30 @@ async function bridgeWs(sock) {
       s.once("close", () => rej(new Error("closed before {\"t\":\"connect\"}")));
       parse();
     }), T, "bridge connect");
+  } finally { s.destroy(); }
+}
+
+// The relay bridge over plain HTTPS (long-poll), for proxies that refuse the
+// WebSocket upgrade: POST /relay opens a session once the bridge's TCP
+// connection to the relay is up (200 {"id"}); the session is closed again.
+async function bridgeHttps(sock) {
+  const s = await tlsTo(BRIDGE, sock);
+  try {
+    s.write(`POST ${BRIDGE_HTTP_PATH} HTTP/1.1\r\nHost: ${BRIDGE}\r\nContent-Length: 0\r\nUser-Agent: agent-mesh-net-probe\r\n\r\n`);
+    const { code, head, rest } = await readHead(s, "HTTPS relay");
+    const len = Number(/\r\ncontent-length:\s*(\d+)/i.exec(head)?.[1] ?? 0);
+    const body = await race(new Promise((res) => {
+      let b = rest;
+      if (b.length >= len) return res(b);
+      s.on("data", (d) => { b = Buffer.concat([b, d]); if (b.length >= len) res(b); });
+      s.once("close", () => res(b));
+    }), T, "HTTPS relay body");
+    let j = {}; try { j = JSON.parse(body.subarray(0, len).toString()); } catch {}
+    if (code === 200 && typeof j.id !== "string") throw new Error("answered 200 without a session (no /relay on this bridge yet)");
+    if (code !== 200) throw new Error(`answered ${code || "not HTTP"}${j.error ? ` (${j.error})` : ""}`);
+    s.write(`DELETE /relay/${j.id} HTTP/1.1\r\nHost: ${BRIDGE}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    await readHead(s, "HTTPS relay close").catch(() => {});
+    return true;
   } finally { s.destroy(); }
 }
 
@@ -220,13 +248,14 @@ const proxy = envProxy();
 const nodeMajor = Number(process.versions.node.split(".")[0]);
 const hasWS = typeof globalThis.WebSocket === "function";
 
-const [udp1, bh, rel, web, bridgeConnect, ws, express, turn, bg] = await Promise.all([
+const [udp1, bh, rel, web, bridgeConnect, ws, hr, express, turn, bg] = await Promise.all([
   (async () => { for (const [h, p] of STUN_UDP) { const r = await stunUdp(h, p); if (r.ok) return r; if (h === STUN_UDP.at(-1)[0]) return r; } })(),
   Promise.all([33445, 3389, 443].map((p) => tcp(BLACKHOLE, p, 4000))),
   Promise.all([33445, 3389, 443].map((p) => tcp(RELAY[p], p))),
   bothWays(WEB, 443, (s) => httpsGet(WEB, WEB_PATH, s).then((c) => { if (c !== 200) throw new Error(`HTTP ${c}`); }), proxy),
   proxy && !proxy.bad && !proxy.socks ? connectVia(proxy, BRIDGE, 443).then((s) => { s.destroy(); return true; }, (e) => e.message) : Promise.resolve(null),
   bothWays(BRIDGE, 443, bridgeWs, proxy),
+  bothWays(BRIDGE, 443, bridgeHttps, proxy),
   bothWays(EXPRESS, 443, (s) => httpsGet(EXPRESS, "/", s).then((c) => { if (!c) throw new Error("no HTTP answer"); }), proxy),
   bothWays(TURN, 443, turnTls, proxy),
   background(),
@@ -250,27 +279,30 @@ row("HTTPS GET beagle.chat, direct", web.direct === true, web.direct === true ? 
 if (proxy) row("HTTPS GET beagle.chat, via proxy", web.proxy === true, web.proxy === true ? "200" : web.proxy ?? "not tried");
 if (proxy) row("CONNECT bridge.beagle.chat:443 via proxy", bridgeConnect === true, bridgeConnect === true ? "200" : bridgeConnect ?? "not tried");
 row("Relay bridge WebSocket → {\"t\":\"connect\"}", !!ways(ws), ways(ws) ?? `no (${ws.direct}${ws.proxy ? `; via proxy: ${ws.proxy}` : ""})`);
+row("Relay bridge plain HTTPS (long-poll) → session", !!ways(hr), ways(hr) ?? `no (${hr.direct}${hr.proxy ? `; via proxy: ${hr.proxy}` : ""})`);
 row("Express mailbox (lens:443)", !!ways(express), ways(express) ? `answers HTTPS, ${ways(express)}` : `no (${express.direct}${express.proxy ? `; via proxy: ${express.proxy}` : ""})`);
 row("TURN over TLS :443 (calls)", !!ways(turn), ways(turn) ? `answers, ${ways(turn)}` : `no (${turn.direct}${turn.proxy ? `; via proxy: ${turn.proxy}` : ""})`);
 row("Background process", bg.ok, bg.why);
 
 // ---------- verdict ----------
 const tcpRelay = [0, 1].some((i) => bh[i] !== "open" && rel[i] === "open"); // 33445 or 3389
-const bridgeOk = !!ways(ws) && !!ways(express);
-const bridgeOnlyViaProxy = ws.direct !== true && ws.proxy === true;
+const httpsOnly = !ways(ws) && !!ways(hr); // the WebSocket upgrade is blocked, plain HTTPS passes
+const bridgeOk = (!!ways(ws) || !!ways(hr)) && !!ways(express);
+const bridgeOnlyViaProxy = httpsOnly ? hr.direct !== true && hr.proxy === true : ws.direct !== true && ws.proxy === true;
 let level, run;
 if (udp1.ok && tcpRelay) { level = "L0 native"; run = "any Beagle client or agent-mesh, default settings"; }
 else if (tcpRelay) { level = "L1 TCP-only"; run = "agent-mesh ≥ 0.3.3 (picks it itself); own client: @decentnetwork/peer ≥ 0.1.190 with tcpOnlyBootstrap: true"; }
-else if (bridgeOk && (hasWS || nodeMajor >= 22)) {
-  level = "L2 HTTPS bridge";
+else if (bridgeOk && (hasWS || nodeMajor >= 22 || httpsOnly)) {
+  level = httpsOnly ? "L2 HTTPS bridge (plain HTTPS long-poll; WebSocket blocked)" : "L2 HTTPS bridge";
+  const min = httpsOnly ? "0.4.1" : "0.3.4";
   run = bridgeOnlyViaProxy
-    ? `agent-mesh ≥ 0.3.4 started with \`mesh start\` (sets NODE_USE_ENV_PROXY=1)${nodeMajor < 24 ? "; needs Node 24+ for the bridge through a proxy" : ""}`
-    : "agent-mesh ≥ 0.3.4 (picks it itself)";
+    ? `agent-mesh ≥ ${min} started with \`mesh start\` (sets NODE_USE_ENV_PROXY=1)${nodeMajor < 24 ? "; needs Node 24+ for the bridge through a proxy" : ""}`
+    : `agent-mesh ≥ ${min} (picks it itself)`;
   run += "; own client on the peer SDK: no built-in fallback yet";
 }
 else {
   level = "L3 hosted identity";
-  const proxyBlocksBridge = web.proxy === true && ws.proxy !== true;
+  const proxyBlocksBridge = web.proxy === true && ws.proxy !== true && hr.proxy !== true;
   run = bridgeOk ? "upgrade Node to 22+ for L2, or use a hosted identity (MCP connector)"
     : proxyBlocksBridge ? "a hosted identity (MCP connector); or ask whoever runs the proxy to allow bridge.beagle.chat, lens.beagle.chat and turn.beagle.chat (port 443), which gives L2"
     : "a hosted identity (MCP connector); this host cannot reach the network itself";

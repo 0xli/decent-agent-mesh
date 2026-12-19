@@ -17,6 +17,12 @@
 //   join through the HTTPS relay bridge (relay-bridge.mjs) and deliver both ways
 //   live. With NO_BRIDGE=1 ("relayBridge": false) it must stay joined:false
 //   (0.3.2 said joined:true here).
+// MESH_TEST_TCP=443only LOCAL_BRIDGE=nows BRIDGE_SERVER=<decentlan-bridge>/server-v1.mjs:
+//   this test runs that bridge on loopback behind a front proxy that answers 502
+//   to every WebSocket upgrade and passes plain HTTP (like the Gemini sandbox
+//   proxy, 2026-12-18). cloud's relayBridge points at the front, so its WebSocket
+//   fails and it must join through the bridge's plain-HTTPS /relay (long-poll)
+//   and deliver both ways live.
 // MESH_TEST_TCP=connectproxy: no direct TCP at all; cloud has HTTPS_PROXY pointing
 //   at a CONNECT proxy this test runs, and must join through the bridge via it.
 // MESH_TEST_TCP=proxy: cloud gets only an intercepting proxy on 443/80 (like a
@@ -24,7 +30,7 @@
 // say no relay is reachable and stay joined:false.
 // Fresh identities in the scratch dir only; every daemon it starts is stopped.
 import { spawn, execFileSync } from "node:child_process";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -72,6 +78,29 @@ if (TCP_MODE === "connectproxy") {
   srv.unref();
   PROXY_URL = `http://127.0.0.1:${srv.address().port}`;
 }
+// LOCAL_BRIDGE=nows: our own bridge on loopback, behind a front that blocks WebSocket upgrades.
+const front = { upgrades: 0, relayRequests: 0, url: "", bridgePort: 0, proc: null };
+if (process.env.LOCAL_BRIDGE === "nows") {
+  const server = process.env.BRIDGE_SERVER;
+  if (!server || !existsSync(server)) throw new Error("LOCAL_BRIDGE=nows needs BRIDGE_SERVER=<path to decentlan-bridge server-v1.mjs>");
+  front.bridgePort = 20000 + Math.floor(Math.random() * 20000);
+  mkdirSync(join(ROOT, "bridge"), { recursive: true });
+  front.proc = spawn(process.execPath, [server], { cwd: dirname(server), stdio: ["ignore", openSync(join(ROOT, "bridge", "bridge.log"), "a"), openSync(join(ROOT, "bridge", "bridge.log"), "a")],
+    env: { ...process.env, BRIDGE_PORT: String(front.bridgePort), BRIDGE_DATA_DIR: join(ROOT, "bridge"), BRIDGE_ORIGIN: "e2e.local" } });
+  const srv = createServer((req, res) => {
+    if (req.url.startsWith("/relay")) front.relayRequests++;
+    const up = httpRequest({ host: "127.0.0.1", port: front.bridgePort, method: req.method, path: req.url, headers: req.headers }, (ur) => { res.writeHead(ur.statusCode, ur.headers); ur.pipe(res); });
+    up.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(up);
+  });
+  srv.on("upgrade", (_req, sock) => { front.upgrades++; sock.on("error", () => {}); sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  srv.unref();
+  front.url = `ws://127.0.0.1:${srv.address().port}/relay-ws`;
+  agents.cloud.config.relayBridge = front.url;
+  writeFileSync(agents.cloud.f("config.json"), JSON.stringify(agents.cloud.config));
+  for (let i = 0; i < 100; i++) { try { if ((await fetch(`http://127.0.0.1:${front.bridgePort}/healthz`)).ok) break; } catch {} await new Promise((r) => setTimeout(r, 200)); }
+}
 const procs = new Set();
 function startDaemon(a) {
   const out = openSync(a.f("peerd.log"), "a");
@@ -88,6 +117,7 @@ function startDaemon(a) {
   say(`${a.name}: daemon started (pid ${p.pid}${a.noUdp ? ", UDP blocked" : ""}${a.noUdp && TCP_MODE ? `, TCP ${TCP_MODE}` : ""}${a.config.tcpOnlyBootstrap ? ", tcpOnlyBootstrap" : ""})`);
 }
 async function stopAll() {
+  front.proc?.kill();
   await Promise.all(Object.values(agents).map(async (a) => {
     const p = a.proc; if (!p || p.exitCode !== null) return;
     p.kill("SIGTERM");
@@ -133,7 +163,8 @@ async function main() {
     say(`${a.name}: joined in ${((Date.now() - a.startedAt) / 1000).toFixed(0)} s, userid ${a.userid}${s.tcpOnly ? `, ${s.tcpRelays} relay(s) connected, ${s.tcpReachable} reachable` : ""}`);
     if (s.tcpOnly && !(s.tcpRelays > 0)) throw new Error(`${a.name} reports joined with 0 relays connected`);
     if (a === cloud && (TCP_MODE === "443only" || TCP_MODE === "connectproxy") && !s.relayBridge) throw new Error(`${TCP_MODE}: cloud joined but not through the relay bridge`);
-    if (s.relayBridge) say(`${a.name}: relays through ${s.relayBridge}`);
+    if (s.relayBridge) say(`${a.name}: relays through ${s.relayBridge} (${s.relayBridgeVia})`);
+    if (a === cloud && front.url && s.relayBridgeVia !== "https") throw new Error(`LOCAL_BRIDGE=nows: cloud joined via "${s.relayBridgeVia}", not the plain-HTTPS fallback`);
   }
   writeFileSync(home.f("allow.txt"), cloud.userid + "\n");
   writeFileSync(cloud.f("allow.txt"), home.userid + "\n");
@@ -156,6 +187,11 @@ async function main() {
   const udpSends = (read(cloud.f("peerd.log")).match(/ENETUNREACH/g) ?? []).length;
   say(`cloud log ENETUNREACH lines: ${udpSends}`);
   if (PROXY_URL) say(`cloud went out only through the proxy, to: ${[...proxied].join(", ")}`);
+  if (front.url) {
+    const h = await (await fetch(`http://127.0.0.1:${front.bridgePort}/healthz`)).json();
+    say(`front: ${front.upgrades} WebSocket upgrade(s) answered 502, ${front.relayRequests} /relay request(s) passed; bridge: ${h.https.open} HTTPS session(s) open, ${h.https.totalOpened} opened, ${h.open} connection(s) in all`);
+    if (!front.upgrades || !(h.https.open > 0)) throw new Error("LOCAL_BRIDGE=nows: expected a refused upgrade and open HTTPS sessions");
+  }
   say(`cloud relay lines: ${read(cloud.f("peerd.log")).split("\n").filter((l) => /tcp-only/.test(l)).map((l) => l.replace(/^\S+\s+/, "")).join(" | ")}`);
   say("PASS");
 }

@@ -111,6 +111,14 @@ tcp-only: 3 relay(s) connected
 and `mesh id` shows `… reachable through the HTTPS bridge`.
 
 - **Needs Node 22 or later** (the built-in WebSocket).
+- **WebSocket blocked, plain HTTPS allowed (from 0.4.1):** some proxies answer the
+  WebSocket upgrade with 502 or 404 but pass ordinary HTTPS requests (a Gemini
+  sandbox, 2026-12-18). The daemon then uses the same bridge over plain HTTPS
+  (`https://bridge.beagle.chat/relay`, long-poll) and logs
+  `relay bridge: relays go through … (plain HTTPS long-poll, port 443: the WebSocket upgrade is blocked here)`.
+  Same relays, same end-to-end encryption, no identity sent; slower than the
+  WebSocket (each direction is a request round trip). `mesh probe` shows it on
+  its own line, `Relay bridge plain HTTPS (long-poll) → session`.
 - **Behind an `HTTPS_PROXY`:** `mesh start` sets `NODE_USE_ENV_PROXY=1` for the
   daemon so Node uses the proxy (Node 24 or later). If you start `peerd.mjs`
   another way (pm2, systemd), set `NODE_USE_ENV_PROXY=1` yourself. The proxy
@@ -216,6 +224,15 @@ on 33445, two of them (47.100.103.201, 139.129.193.117) also on 3389, none on 44
 
 `MESH_TEST_TCP=443only`, `connectproxy`, `proxy` and `NO_BRIDGE=1` select these in
 `npm run test:tcp-only`. Not yet tried on a real cloud host.
+
+**Plain-HTTPS fallback (2026-12-18).** `MESH_TEST_TCP=443only LOCAL_BRIDGE=nows
+BRIDGE_SERVER=<decentlan-bridge>/server-v1.mjs` runs that bridge on loopback
+behind a front proxy that answers 502 to every WebSocket upgrade (as the Gemini
+sandbox proxy did). cloud joined in 43–73 s through `/relay` with 2 relays and
+became an online friend of home. Live ACK both ways in two of three runs; in the
+first, cloud's message went by the mailbox (`offline`) because its friend
+session was not live at that moment. The same mode through the public bridge
+over WebSocket, with this client: joined in 45 s, live ACK both ways.
 
 **`mesh probe` (2026-12-08).** On this Mac, with `--import ./test/no-udp.mjs --import ./test/tcp-ports.mjs`
 and `test/connect-proxy.mjs` as the proxy:

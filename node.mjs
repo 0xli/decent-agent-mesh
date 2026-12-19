@@ -155,7 +155,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
   });
   const every = (ms, fn) => { timers.push(setInterval(() => { try { fn(); } catch (e) { log(`timer error: ${e?.message ?? e}`); } }, ms)); };
 
-  let TCP_ONLY = false, TCP_REACHABLE = null, RELAY_BRIDGE = null, WEB_PORT = null, JOINED = false, EXPRESS = [];
+  let TCP_ONLY = false, TCP_REACHABLE = null, RELAY_BRIDGE = null, RELAY_BRIDGE_VIA = null, WEB_PORT = null, JOINED = false, EXPRESS = [];
   const expressStatus = () => {
     try { return (peer.expressHealth?.() ?? []).map((h) => ({ node: h.node, ok: h.fails === 0 && h.lastOkMs > 0, doorbell: h.doorbell })); }
     catch { return []; }
@@ -168,7 +168,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
   const writeStatus = (joined, online = true) => writeFileSync(P("status.json"), JSON.stringify(
     { name: NAME, address: peer.address(), userid: peer.userid(), online, joined, express: expressStatus(),
       profile: advertised(), ...(hosted ? { host: hosted } : { pid: process.pid }), web: WEB_PORT ? `http://127.0.0.1:${WEB_PORT}/` : null,
-      ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE } : {}) } : {}), ts: now() }, null, 2));
+      ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE, relayBridgeVia: RELAY_BRIDGE_VIA } : {}) } : {}), ts: now() }, null, 2));
 
   async function start() {
     const { Peer, carrierIdFromAddress } = await loadSdk();
@@ -250,33 +250,34 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     }
 
     // Relay bridge (see BRIDGE_SETTING): when it is on, every relay socket the peer
-    // opens goes through wss://…/relay-ws instead of raw TCP. The net.connect hook is
+    // opens goes through wss://…/relay-ws (or plain HTTPS …/relay where a proxy blocks
+    // the WebSocket upgrade) instead of raw TCP. The net.connect hook is
     // per process and keyed by relay host:port; each identity adds its own relays.
     if (TCP_ONLY && BRIDGE_SETTING !== false && (BRIDGE_SETTING !== undefined || TCP_REACHABLE === 0)) {
       const bridges = typeof BRIDGE_SETTING === "string" ? [BRIDGE_SETTING] : Array.isArray(BRIDGE_SETTING) ? BRIDGE_SETTING : DEFAULT_BRIDGES;
-      if (!hasWebSocket()) log(`relay bridge: needs Node 22 or later (no WebSocket in Node ${process.version}); not used`);
+      if (!hasWebSocket()) log(`relay bridge: no WebSocket in Node ${process.version} (Node 22+ has it); trying the bridge over plain HTTPS only`);
+      if ((process.env.HTTPS_PROXY || process.env.https_proxy) && process.env.NODE_USE_ENV_PROXY !== "1") log("relay bridge: HTTPS_PROXY is set but NODE_USE_ENV_PROXY is not; the bridge connection will bypass the proxy (start with `mesh start`, or set NODE_USE_ENV_PROXY=1, Node 24+)");
+      // The bridge connects only to bootstrap nodes in bgservers.json, on 33445, 3389 or 443.
+      const listed = new Set((SERVERS.bootstrapNodes ?? []).map((n) => n.ipv4 ?? n.host));
+      const ok = (n) => (!listed.size || listed.has(n.host)) && [33445, 3389, 443].includes(Number(n.port));
+      const cand = BOOTSTRAPS.filter(ok);
+      let reach = [], used = null, via = null;
+      for (const b of bridges) {
+        const r = await Promise.all(cand.map((n) => probeViaBridge(b, n.host, n.port)));
+        if (stopped) return;
+        reach = cand.filter((_, i) => r[i]);
+        // "ws", or "https" when the WebSocket upgrade is blocked (a proxy) and
+        // plain HTTPS long-poll reaches the bridge instead (relay-bridge.mjs).
+        if (reach.length) { used = b; via = r.includes("ws") ? "ws" : "https"; break; }
+      }
+      if (!used) log(`relay bridge: ${bridges.join(", ")} reached none of ${cand.length} relays (is HTTPS to the bridge allowed from this host?); cannot join. See docs/RESTRICTED-NETWORKS.md`);
       else {
-        if ((process.env.HTTPS_PROXY || process.env.https_proxy) && process.env.NODE_USE_ENV_PROXY !== "1") log("relay bridge: HTTPS_PROXY is set but NODE_USE_ENV_PROXY is not; the bridge connection will bypass the proxy (start with `mesh start`, or set NODE_USE_ENV_PROXY=1, Node 24+)");
-        // The bridge connects only to bootstrap nodes in bgservers.json, on 33445, 3389 or 443.
-        const listed = new Set((SERVERS.bootstrapNodes ?? []).map((n) => n.ipv4 ?? n.host));
-        const ok = (n) => (!listed.size || listed.has(n.host)) && [33445, 3389, 443].includes(Number(n.port));
-        const cand = BOOTSTRAPS.filter(ok);
-        let reach = [], used = null;
-        for (const b of bridges) {
-          const r = await Promise.all(cand.map((n) => probeViaBridge(b, n.host, n.port)));
-          if (stopped) return;
-          reach = cand.filter((_, i) => r[i]);
-          if (reach.length) { used = b; break; }
-        }
-        if (!used) log(`relay bridge: ${bridges.join(", ")} reached none of ${cand.length} relays (is HTTPS to the bridge allowed from this host?); cannot join. See docs/RESTRICTED-NETWORKS.md`);
-        else {
-          const rest = BOOTSTRAPS.filter((n) => !reach.includes(n));
-          BOOTSTRAPS.splice(0, BOOTSTRAPS.length, ...reach, ...rest);
-          install(bridges.slice(bridges.indexOf(used)), BOOTSTRAPS.filter(ok).map((n) => `${n.host}:${n.port}`));
-          RELAY_BRIDGE = used;
-          TCP_REACHABLE = reach.length;
-          log(`relay bridge: relays go through ${used} (HTTPS, port 443); ${reach.length} of ${cand.length} relays reachable through it`);
-        }
+        const rest = BOOTSTRAPS.filter((n) => !reach.includes(n));
+        BOOTSTRAPS.splice(0, BOOTSTRAPS.length, ...reach, ...rest);
+        install(bridges.slice(bridges.indexOf(used)), BOOTSTRAPS.filter(ok).map((n) => `${n.host}:${n.port}`));
+        RELAY_BRIDGE = used; RELAY_BRIDGE_VIA = via;
+        TCP_REACHABLE = reach.length;
+        log(`relay bridge: relays go through ${used} (${via === "https" ? "plain HTTPS long-poll, port 443: the WebSocket upgrade is blocked here" : "WebSocket over HTTPS, port 443"}); ${reach.length} of ${cand.length} relays reachable through it`);
       }
     }
 
