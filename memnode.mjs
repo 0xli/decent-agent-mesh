@@ -47,6 +47,11 @@ const STATE_FILES = {
   announceKey: "announce-data-key.json",
 };
 const MAX_EVENTS = 2000;
+// The SDK remembers up to 20,000 delivered-message ids for 30 days (duplicate
+// resend guard). Carried in meshState that would grow peer.save past the
+// session API's body cap; the newest DELIVERED_KEEP ids are plenty to catch
+// resends of what arrived lately.
+export const DELIVERED_KEEP = 2000;
 // Events the owner would miss if the session ended (status changes are not counted).
 const COUNTED = new Set(["message", "friend-request"]);
 const X25519_PKCS8 = Buffer.from("302e020100300506032b656e04220420", "hex");
@@ -57,6 +62,15 @@ export function publicKeyOf(secretKey) {
   try {
     return createPublicKey(createPrivateKey({ key: der, format: "der", type: "pkcs8" })).export({ format: "der", type: "spki" }).subarray(-32);
   } finally { der.fill(0); }
+}
+
+/** The SDK's delivered-id file ({"v":2,"ids":[[id, sec], ...]}, oldest first) cut to the newest `keep`. */
+export function trimDelivered(text, keep = DELIVERED_KEEP) {
+  if (typeof text !== "string") return text;
+  let o;
+  try { o = JSON.parse(text); } catch { return undefined; }   // unreadable: drop it rather than carry it
+  if (!o || !Array.isArray(o.ids) || o.ids.length <= keep) return text;
+  return JSON.stringify({ ...o, ids: o.ids.slice(-keep) });
 }
 
 /**
@@ -125,7 +139,8 @@ export function createMemoryIdentity({ blob, parsed, scratchRoot, bootstrapNodes
     sdk = await loadSdk();
     dir = mkdtempSync(join(scratchRoot, "s-"));   // mode 0700
     for (const [k, f] of Object.entries(STATE_FILES)) {
-      if (typeof state[k] === "string") writeFileSync(join(dir, f), state[k], { mode: 0o600 });
+      const v = k === "delivered" ? trimDelivered(state[k]) : state[k];
+      if (typeof v === "string") writeFileSync(join(dir, f), v, { mode: 0o600 });
     }
     peer = await sdk.Peer.create({
       keyPair, keyFile: join(dir, "peer.save"), bootstrapNodes, expressNodes, tcpOnlyBootstrap: tcpOnly,
@@ -201,6 +216,8 @@ export function createMemoryIdentity({ blob, parsed, scratchRoot, bootstrapNodes
   };
 
   /** Messages and friend requests the owner has not acknowledged yet (plus any cut by the event cap). */
+  /** End any held poll now (its answer goes out at once). */
+  const wake = () => { for (const w of waiters) w(); waiters.clear(); };
   const unread = () => events.filter((e) => COUNTED.has(e.type)).length + overflow;
 
   /** Stop the identity, wipe its scratch folder; with `keep`, return the new meshState (no key). */
@@ -215,6 +232,7 @@ export function createMemoryIdentity({ blob, parsed, scratchRoot, bootstrapNodes
       const meshState = { v: 1, savedAt: new Date().toISOString(), profile };
       for (const [k, f] of Object.entries(STATE_FILES)) {
         try { meshState[k] = readFileSync(join(dir, f), "utf8"); } catch { if (typeof state[k] === "string") meshState[k] = state[k]; }
+        if (k === "delivered") { meshState[k] = trimDelivered(meshState[k]); if (meshState[k] === undefined) delete meshState[k]; }
       }
       out = meshState;
     }
@@ -224,5 +242,5 @@ export function createMemoryIdentity({ blob, parsed, scratchRoot, bootstrapNodes
     return out;
   }
 
-  return { publicKey, start, stop, poll, status, friends: friendsView, actions, unread, get stopped() { return stopped; }, get dir() { return dir; } };
+  return { publicKey, start, stop, poll, status, friends: friendsView, actions, unread, wake, get stopped() { return stopped; }, get dir() { return dir; } };
 }

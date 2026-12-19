@@ -185,13 +185,16 @@ Drive after `mesh stop`.
   start (new friends, profile). Always end with `mesh stop`. A session holding
   messages or friend requests the agent has not fetched is kept up to 15 min;
   if it is dropped anyway, the agent's next session logs how many were lost.
-- One session per identity: a second `mesh start --via` with the same file, or a
-  file whose identity the bridge already runs, is refused (409). The file's
-  public key must be its secret key's, so nobody else can take the slot.
+- One session per identity. The file's public key must be its secret key's, so
+  a `peer.save` proves ownership: a second `mesh start --via` with the same
+  identity (say after the first client crashed) takes the running session over,
+  with its unread messages; the old client's session id stops working. An
+  identity the bridge runs from its own folder is refused (409).
 - The session id is sent only in the `Authorization: Session <id>` header.
 - Limits: 3 sessions per address (IPv6 per /64) and 20 in all; 10 opens per
-  address per minute, one at a time; a 256 KiB `peer.save`; 30 sends and friend
-  requests per session per minute.
+  address per minute, one at a time; a 2 MiB `peer.save`; 30 actions (send, friend,
+  accept, profile) per session per minute. The returned state keeps the newest
+  2000 delivered-message ids (the SDK keeps up to 20,000 locally).
 - The returned `peer.save` carries the state in a `meshState` field. A normal
   daemon ignores that field: it reads the key and starts with no friends.
 

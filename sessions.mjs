@@ -30,9 +30,14 @@
 // X-Real-IP set by the local front (Caddy: header_up X-Real-IP {remote_host});
 // X-Forwarded-For is ignored. The API listens on loopback only.
 //
-// One session per identity: an identity already hosted here (a session, or a
-// file identity of this host) is refused with 409. The public key must be the
-// secret key's (memnode.parseBlob), so only the key's owner can hold its slot.
+// One session per identity. The public key must be the secret key's
+// (memnode.parseBlob), so a peer.save proves ownership. An open for an identity
+// a session already runs therefore TAKES OVER that session (a client that
+// crashed and starts again gets its unread events, not a lockout): the old id
+// stops working (404 "taken over"), the running identity and its events stay,
+// the state in the new peer.save is ignored (the running one is newer). Only
+// an identity this host runs from a home folder, or one being opened right
+// now, is refused with 409.
 // What the server holds: see memnode.mjs (secret key in memory only, SDK state
 // in a private RAM folder, nothing written to disk, no key in any log).
 import { createServer } from "node:http";
@@ -89,14 +94,16 @@ function privateScratch(parent, allowDisk, log) {
     throw new Error(`${parent} is not on tmpfs/ramfs: session state would touch the disk. Use a RAM folder (MESH_SESSION_SCRATCH), or MESH_SESSION_SCRATCH_DISK=1 for tests only`);
   }
   const uid = process.getuid?.();
-  // Folders a crashed host left: real folders of ours whose owner process is gone.
+  // Folders a crashed host left: real folders of ours whose owner process is gone
+  // (or with no owner.pid at all, if a host died between making it and writing that, after an hour).
   for (const n of readdirSync(parent)) {
     if (!n.startsWith("mesh-sessions-")) continue;
     const p = join(parent, n);
     try {
       const st = lstatSync(p);
       if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) continue;
-      const pid = Number(readFileSync(join(p, "owner.pid"), "utf8"));
+      let pid = null;
+      try { pid = Number(readFileSync(join(p, "owner.pid"), "utf8")); } catch { if (Date.now() - st.mtimeMs < 3_600_000) continue; }
       if (pid && alive(pid)) continue;
       rmSync(p, { recursive: true, force: true });
       log(`removed ${p}, left by a host that is gone`);
@@ -122,7 +129,7 @@ function privateScratch(parent, allowDisk, log) {
 export function createSessions({
   scratchParent = "/dev/shm", allowDiskScratch = false, allowSwap = false, network, isHosted = () => false,
   maxSessions = 20, maxPerIp = 3, maxOpening = 5, maxOpeningPerIp = 1, opensPerMinute = 10, actionsPerMinute = 30,
-  maxBlob = 256 << 10, bodyMs = 10_000, idleMs = 90_000, holdMs = 15 * MINUTE, pollMs = 20_000, openDelayMs = 0,
+  maxBlob = 2 << 20, bodyMs = 10_000, idleMs = 90_000, holdMs = 15 * MINUTE, pollMs = 20_000, openDelayMs = 0,
   log = () => {}, wrap = (_id, fn) => fn(),
 } = {}) {
   const swaps = swapsInUse();
@@ -203,9 +210,25 @@ export function createSessions({
     try {
       try { raw = await readBody(req, maxBlob); } catch (e) { return refuse(req, res, e.code === 413 || e.code === 408 ? e.code : 400, e.message); }
       try { parsed = parseBlob(raw); } catch (e) { return fail(res, 400, e.message); } finally { raw.fill(0); }
-      if (byKey.has(parsed.publicKey) || isHosted(parsed.publicKey)) {
+      const running = byKey.get(parsed.publicKey);
+      if (running === "opening" || isHosted(parsed.publicKey)) {
         parsed.keyPair.secretKey.fill(0);
-        return fail(res, 409, "this identity is already hosted here: end that session first (or wait for the abandoned one to be dropped)");
+        return fail(res, 409, running === "opening" ? "this identity is being opened right now: try again in a few seconds" : "this identity runs on this host from its own folder");
+      }
+      if (running && sessions.has(running)) {   // the owner again: take the running session over
+        parsed.keyPair.secretKey.fill(0);
+        const s = sessions.get(running);
+        sessions.delete(s.id);
+        remember(ended, s.id, { why: "taken over by a newer open of the same identity", lost: 0, at: Date.now() });
+        s.id = randomBytes(24).toString("base64url");
+        Object.assign(s, { ip, lastSeen: Date.now(), held: false });
+        sessions.set(s.id, s); byKey.set(parsed.publicKey, s.id);
+        s.node.wake();   // the old client's held poll ends (with a 404)
+        if (gone) { orphaned++; return; }   // nobody has the new id: the idle sweep (and the unread hold) handle it as before
+        const unread = s.node.unread();
+        log(`session ${s.userid.slice(0, 8)} taken over by a new open (${unread} unread kept)`);
+        return send(res, 200, { ok: true, session: s.id, takenOver: true, unread, ...s.node.status(), friends: s.node.friends(), idleMs, pollMs,
+          note: `This identity was already running here: this open took that session over (${unread} unread event(s) kept; the state in the peer.save you sent was not used). The old session id no longer works. Send the id as "Authorization: Session <id>"; end with DELETE.` });
       }
       byKey.set(parsed.publicKey, "opening"); claimed = true;
       const net = await network();
@@ -239,12 +262,10 @@ export function createSessions({
   }
 
   async function act(s, verb, req, res) {
-    if (verb === "send" || verb === "friend") {
-      const now = Date.now();
-      s.acts = s.acts.filter((t) => now - t < MINUTE);
-      if (s.acts.length >= actionsPerMinute) { req.resume(); return fail(res, 429, `at most ${actionsPerMinute} sends and friend requests per minute`, true); }
-      s.acts.push(now);
-    }
+    const now = Date.now();
+    s.acts = s.acts.filter((t) => now - t < MINUTE);
+    if (s.acts.length >= actionsPerMinute) { req.resume(); return fail(res, 429, `at most ${actionsPerMinute} actions (send, friend, accept, profile) per minute`, true); }
+    s.acts.push(now);
     let b;
     try { b = await readJson(req); } catch (e) { return refuse(req, res, [408, 413].includes(e.code) ? e.code : 400, e.message); }
     const a = s.node.actions;
@@ -279,8 +300,10 @@ export function createSessions({
     if (!Number.isSafeInteger(since) || since < 0) return fail(res, 400, "since must be a number");
     let gone = false;
     res.on("close", () => { gone = true; });
+    const myId = s.id;
     const r = await s.node.poll(since, wait);
     if (gone || res.writableEnded) return;
+    if (s.id !== myId) return fail(res, 404, "session ended (taken over by a newer open of the same identity)");
     send(res, 200, { ok: true, ...r, status: s.node.status(), friends: s.node.friends() });
   }
 

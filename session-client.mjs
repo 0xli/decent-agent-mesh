@@ -124,6 +124,7 @@ async function open() {
   if (!r.ok || !j.session) throw new Error(`${BASE} answered ${r.status}: ${j.error ?? "no session"}`);
   session = j.session;
   last = j;
+  if (j.takenOver) log(`TOOK OVER the session this identity already had on the bridge (left by a crashed or killed client); ${j.unread ?? 0} unread event(s) kept and fetched next`);
   if (j.lost) {
     log(`LOST while no session was open: ${j.lost.events} message(s)/friend request(s) of the previous session were not acknowledged before it was dropped and may be lost (${j.lost.why}, ${j.lost.at}); check with the sender`);
   }

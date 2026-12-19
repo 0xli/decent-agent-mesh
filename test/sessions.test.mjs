@@ -202,17 +202,53 @@ test("a held poll keeps the session alive and returns at once when it ends", asy
   assert.ok([200, 404].includes(r.status));
 });
 
-test("duplicates refused: a second session, and a keypair a home identity runs", async () => {
-  const k = newKey(), ip = newIp();
-  const a = await (await open(k.blob, ip)).json();
-  const dup = await open(k.blob, newIp());
-  assert.equal(dup.status, 409);
-  assert.match((await dup.json()).error, /already hosted/);
-  await end(a.session);
-  const ok = await open(k.blob, ip);
-  assert.equal(ok.status, 200);
-  await end((await ok.json()).session);
+test("a second open by the owner takes the running session over; a home identity's keypair is refused", async () => {
+  const k = newKey();
+  const a = await (await open(k.blob, newIp())).json();
+  const held = call(a.session, "GET", "?since=0");   // the first client's poll, held
+  await sleep(200);
+  // The client "crashed" and starts again with the same peer.save.
+  const r = await open(k.blob, newIp());
+  assert.equal(r.status, 200, "no lockout");
+  const b = await r.json();
+  assert.equal(b.takenOver, true);
+  assert.notEqual(b.session, a.session);
+  assert.equal(b.userid, a.userid);
+  assert.match(b.note, /took that session over/);
+  const h = await held;
+  assert.equal(h.status, 404, "the old client's held poll ends at once");
+  assert.match((await h.json()).error, /taken over/);
+  const old = await call(a.session, "GET", "?wait=0");
+  assert.equal(old.status, 404);
+  assert.match((await old.json()).error, /taken over/);
+  assert.equal((await call(b.session, "GET", "?since=0&wait=0")).status, 200);
+  assert.equal(sessionDirs().length, 1, "still one running identity");
+  assert.equal((await end(a.session)).status, 404, "the old id cannot end it");
+  assert.equal((await end(b.session)).status, 200);
   assert.equal((await open(homeKey.blob, newIp())).status, 409, "the host runs this keypair from a home folder");
+});
+
+test("a busy identity's delivered-id history: a large peer.save opens, the state comes back trimmed", async () => {
+  const k = newKey();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ids = Array.from({ length: 20_000 }, (_, i) => [`mxt${i.toString(36).padStart(6, "0")}-${"x".repeat(12)}`, nowSec - 20_000 + i]);
+  const delivered = JSON.stringify({ v: 2, ids });
+  const blob = JSON.stringify({ ...JSON.parse(k.blob), meshState: { v: 1, delivered } });
+  assert.ok(blob.length > 256 << 10 && blob.length < 2 << 20, `blob ${blob.length} B`);
+  const r = await open(blob, newIp());
+  assert.equal(r.status, 200, await r.clone().text());
+  const o = await r.json();
+  const back = await (await end(o.session)).json();
+  const got = JSON.parse(back.meshState.delivered);
+  assert.equal(got.ids.length, 2000);
+  assert.deepEqual(got.ids.at(-1), ids.at(-1), "the newest ids are kept");
+  assert.deepEqual(got.ids[0], ids[20_000 - 2000]);
+  // Merged and opened again: well under the cap from now on.
+  const merged = JSON.stringify({ ...JSON.parse(k.blob), meshState: back.meshState });
+  assert.ok(merged.length < 256 << 10);
+  const again = await open(merged, newIp());
+  assert.equal(again.status, 200);
+  await end((await again.json()).session);
 });
 
 test("limits: opens in progress count, an oversized body is refused before it is read, open rate, per-address cap", async () => {
@@ -228,7 +264,7 @@ test("limits: opens in progress count, an oversized body is refused before it is
 
   // Content-Length over the limit: answered at once, connection closed, body never read.
   const t0 = Date.now();
-  const big = await hangingOpen(newIp(), 1 << 20);
+  const big = await hangingOpen(newIp(), 3 << 20);
   assert.equal(big.status, 413);
   assert.ok(Date.now() - t0 < 700, "answered without waiting for the body");
   assert.equal(big.connection, "close");
@@ -262,6 +298,19 @@ test("limits: opens in progress count, an oversized body is refused before it is
   const limited = await open(newKey().blob, rip);
   assert.equal(limited.status, 429);
   assert.match((await limited.json()).error, /per minute/);
+});
+
+test("all actions share the per-session rate limit", async () => {
+  const o = await (await open(newKey().blob, newIp())).json();
+  let limited = null;
+  for (let i = 0; i < 31 && !limited; i++) {
+    const r = await call(o.session, "POST", i % 2 ? "/accept" : "/profile", i % 2 ? { userid: "nobody" } : { name: `n${i}` });
+    if (r.status === 429) limited = { i, body: await r.json() };
+  }
+  assert.ok(limited, "the 31st action is refused");
+  assert.equal(limited.i, 30);
+  assert.equal(limited.body.retry, true);
+  await end(o.session);
 });
 
 test("bad input", async () => {

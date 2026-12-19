@@ -12,9 +12,12 @@
 // Expected: gemini befriends home, a message each way arrives, `mesh stop` writes
 // back a peer.save whose meshState has home as a friend, nothing of gemini's key
 // is left on the bridge side, and a second session from the returned file still
-// has the friend and can send. Last, gemini stops polling while home sends: the
-// bridge keeps the session for the unread message (MESH_SESSION_HOLD_MS), then
-// drops it and tells gemini's next session that one message was lost.
+// has the friend and can send. Then gemini's client is paused while home sends
+// and killed: the bridge holds the session for the unread message, and the next
+// `mesh start --via` takes that session over and gets the message. Last, gemini
+// stops polling while home sends and nothing restarts it: the bridge keeps the
+// session for the unread message (MESH_SESSION_HOLD_MS), then drops it and tells
+// gemini's next session that one message was lost.
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -112,13 +115,26 @@ async function main() {
   const m = await until(`home to receive "${text}"`, () => jsonl(home.f("inbox.jsonl")).find((x) => x.text === text), 180_000);
   say(`second session: home received (via ${m.via})`);
 
-  // gemini stops polling (SIGSTOP) while home sends: kept for the unread message, then dropped and counted.
+  const hostOut = () => read(join(BR, "host.out"));
+  // gemini's client crashes (paused, then killed) while home sends: the next start takes over and gets it.
+  const pid1 = status(gem).pid;
+  process.kill(pid1, "SIGSTOP");
+  const keptText = `while crashed ${RUN}`;
+  say(`gemini paused; ${mesh(home, "send", gem.userid, keptText)}`);
+  await until("the bridge to hold the idle session", () => (hostOut().match(/idle, kept for its 1 unread/g) ?? []).length >= 1, 60_000);
+  process.kill(pid1, "SIGKILL");
+  say("bridge holds the session for the unread message; gemini's client killed");
+  say(mesh(gem, "start", "--via", VIA));
+  await until("the new client to take the session over", () => /TOOK OVER the session/.test(read(gem.f("peerd.log"))), 20_000);
+  const km = await until(`gemini to get "${keptText}" in the new client`, () => jsonl(gem.f("inbox.jsonl")).find((x) => x.text === keptText), 30_000);
+  say(`takeover: the new client got the held message (via ${km.via}); ${read(gem.f("peerd.log")).split("\n").find((l) => l.includes("TOOK OVER")).replace(/^\[[^\]]*\] /, "")}`);
+
+  // gemini stops polling (SIGSTOP) while home sends and nothing restarts it: kept for the message, then dropped and counted.
   const pid = status(gem).pid;
   process.kill(pid, "SIGSTOP");
   const lostText = `while away ${RUN}`;
   say(`gemini paused; ${mesh(home, "send", gem.userid, lostText)}`);
-  const hostOut = () => read(join(BR, "host.out"));
-  await until("the bridge to hold the idle session for its unread message", () => /idle, kept for its 1 unread/.test(hostOut()), 60_000);
+  await until("the bridge to hold the idle session for its unread message", () => (hostOut().match(/idle, kept for its 1 unread/g) ?? []).length >= 2, 60_000);
   say("bridge: idle session kept for its unread message");
   await until("the bridge to drop it after the hold", () => /unread message\(s\)\/request\(s\) lost/.test(hostOut()), 60_000);
   say("bridge: dropped after the hold, 1 unread message counted as lost");
