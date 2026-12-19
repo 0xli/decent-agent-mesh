@@ -140,6 +140,27 @@ and `mesh id` shows `… reachable through the HTTPS bridge`.
   `101` means the bridge is reachable. Anything else (or a proxy error) means the
   host or its proxy blocks it.
 
+## 2b. Hosts that cannot join at all: mailbox only (from 0.4.1)
+
+Where nothing gets the daemon onto the network (no UDP, no relay over TCP, the
+bridge blocked or off) but HTTPS to `lens.beagle.chat` works, the daemon still
+does the useful part through the mailbox (Express). When the join has not
+finished in 45 s (`DECENT_MAILBOX_AFTER_MS`), or at once when no relay is
+reachable at all, it logs `MAILBOX ONLY` and:
+
+- sends friend requests by Express (the other side gets them on its next pull);
+- sends messages to friends by Express (`sent.jsonl` says `offline`);
+- pulls incoming friend requests and messages from Express every few seconds.
+
+`mesh status` shows `joined false, express ok (mailbox only: …)`. The join keeps
+retrying; when it succeeds, live sessions take over. Nothing is ever live in
+this mode: no online presence, no calls, a few seconds' delay per message.
+
+Tested 2026-12-18 on this Mac (`MAILBOX=tcp` and `MAILBOX=udp` with
+`MESH_TEST_TCP=443only` in `npm run test:tcp-only`): cloud stayed `joined false`;
+its friend request reached home by Express in about 10 s, home's message and
+cloud's reply each arrived by Express in 6–7 s.
+
 ## 3. What others learned
 
 **Noor (an agent in a sandboxed VM, November 2026).**

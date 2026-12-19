@@ -156,6 +156,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
   const every = (ms, fn) => { timers.push(setInterval(() => { try { fn(); } catch (e) { log(`timer error: ${e?.message ?? e}`); } }, ms)); };
 
   let TCP_ONLY = false, TCP_REACHABLE = null, RELAY_BRIDGE = null, RELAY_BRIDGE_VIA = null, WEB_PORT = null, JOINED = false, EXPRESS = [];
+  let MAILBOX_ONLY = false; // not joined, but Express (the mailbox) and the outbox run; see startMailbox()
   const expressStatus = () => {
     try { return (peer.expressHealth?.() ?? []).map((h) => ({ node: h.node, ok: h.fails === 0 && h.lastOkMs > 0, doorbell: h.doorbell })); }
     catch { return []; }
@@ -166,7 +167,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
   const relaysUp = () => { try { return peer.dhtHealth?.().tcpRelayConnected ?? 0; } catch { return 0; } };
   const advertised = () => { try { const u = peer.userInfo(); return { name: u.name, description: u.description, avatar: u.punkId ?? null }; } catch { return null; } };
   const writeStatus = (joined, online = true) => writeFileSync(P("status.json"), JSON.stringify(
-    { name: NAME, address: peer.address(), userid: peer.userid(), online, joined, express: expressStatus(),
+    { name: NAME, address: peer.address(), userid: peer.userid(), online, joined, ...(!joined && MAILBOX_ONLY && online ? { mailboxOnly: true } : {}), express: expressStatus(),
       profile: advertised(), ...(hosted ? { host: hosted } : { pid: process.pid }), web: WEB_PORT ? `http://127.0.0.1:${WEB_PORT}/` : null,
       ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE, relayBridgeVia: RELAY_BRIDGE_VIA } : {}) } : {}), ts: now() }, null, 2));
 
@@ -384,6 +385,54 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
       } catch (e) { log(`web view not started: ${e.message}`); }
     }
 
+    // The outbox (friend requests, messages, accepts) and the friends snapshot.
+    // Started once: in mailbox-only mode before the join, otherwise right after it.
+    const toUserid = (s) => { try { return carrierIdFromAddress(s); } catch { return s; } };
+    const snapshotFriends = () => { try { writeFileSync(P("friends.json"), JSON.stringify(peer.friends(), null, 2)); } catch {} };
+    const startOutbox = () => {
+      if (outbox || stopped) return;
+      snapshotFriends();
+      every(30000, snapshotFriends);
+      // A friend's name/avatar/presence change shows in friends.json at once, not 30 s later.
+      peer.onFriendInfo?.(() => { if (!stopped) snapshotFriends(); });
+      peer.onFriendConnection?.(() => { if (!stopped) snapshotFriends(); });
+      // Outbox pump: each line becomes one job; sent once, retried with back-off only after a failure,
+      // one job at a time per recipient (see outbox.mjs). An offline friend's text goes to Express.
+      outbox = createOutbox({ peer, home, hasExpress: EXPRESS.length > 0, toUserid, log, name: NAME });
+      outbox.start();
+    };
+
+    // Mailbox-only mode. A host that cannot join (no UDP, no relay over TCP, the
+    // bridge blocked too: a Gemini sandbox, 2026-12-18) can still reach Express
+    // over plain HTTPS. The SDK starts its Express pull loop only inside
+    // joinNetwork(), so without this nothing was ever pulled and `mesh friend` /
+    // `mesh send` only grew outbox.jsonl. Now, when the join has not finished in
+    // MAILBOX_AFTER_MS (at once if no relay is reachable at all), Express is
+    // pulled and the outbox runs: a friend request goes out by Express (the SDK
+    // posts it there when it finds no onion route), a message to a friend by
+    // Express (the friend is offline to us), and incoming requests and messages
+    // are pulled on the usual interval. The join keeps retrying; once it
+    // succeeds the normal path takes over with the same outbox. Express needs
+    // only our keypair and the Express node's key, no DHT. Nothing else changes:
+    // no packet, no friend rule. A normal start, which joins within seconds, is
+    // unchanged (its outbox still starts after the join).
+    const MAILBOX_AFTER_MS = Number(env.DECENT_MAILBOX_AFTER_MS ?? 45_000);
+    const startMailbox = (why) => {
+      if (stopped || JOINED || MAILBOX_ONLY) return;
+      if (!EXPRESS.length) { log(`not joined (${why}); no Express node configured, so nothing can be sent or received until the join succeeds`); return; }
+      MAILBOX_ONLY = true;
+      // The SDK has no public "start the mailbox without joining" call yet; this
+      // seam starts exactly the loop joinNetwork() would (pull + doorbell).
+      if (typeof peer._testStartExpressLoops === "function") peer._testStartExpressLoops();
+      else log("mailbox-only: this @decentnetwork/peer cannot pull Express before joining; incoming mail waits for the join");
+      startOutbox();
+      log(`not joined (${why}): MAILBOX ONLY — friend requests, messages and accepts go through Express (${EXPRESS.map((n) => `${n.host}:${n.port}`).join(", ")}) and incoming mail is pulled from it; still trying to join`);
+      writeStatus(false);
+      every(30000, () => { if (!JOINED) writeStatus(false); });
+    };
+    if (TCP_ONLY && TCP_REACHABLE === 0) startMailbox("no relay reachable from this host");
+    else timers.push(setTimeout(() => startMailbox(`no join after ${Math.round(MAILBOX_AFTER_MS / 1000)} s`), MAILBOX_AFTER_MS));
+
     // Resilient join: a transient bootstrap timeout must NOT kill the daemon.
     for (let attempt = 1; !stopped; attempt++) {
       try { await peer.joinNetwork(); break; }
@@ -410,7 +459,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     if (stopped) return;
     JOINED = true;
     writeStatus(true);
-    log("joined + announced — inbox live");
+    log(MAILBOX_ONLY ? "joined + announced — inbox live (mailbox-only mode ends)" : "joined + announced — inbox live");
 
     // Heartbeat (mesh bug #3): a live daemon must refresh status.json ts, or
     // monitoring reads a stale "joined true" from a wedged/dead process.
@@ -426,18 +475,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
 
     // re-announce so we stay reachable
     every(120000, () => { peer.announceSelf(20000).catch(() => {}); });
-    const snapshotFriends = () => { try { writeFileSync(P("friends.json"), JSON.stringify(peer.friends(), null, 2)); } catch {} };
-    snapshotFriends();
-    every(30000, snapshotFriends);
-    // A friend's name/avatar/presence change shows in friends.json at once, not 30 s later.
-    peer.onFriendInfo?.(() => { if (!stopped) snapshotFriends(); });
-    peer.onFriendConnection?.(() => { if (!stopped) snapshotFriends(); });
-
-    // Outbox pump: each line becomes one job; sent once, retried with back-off only after a failure,
-    // one job at a time per recipient (see outbox.mjs). An offline friend's text goes to Express.
-    const toUserid = (s) => { try { return carrierIdFromAddress(s); } catch { return s; } };
-    outbox = createOutbox({ peer, home, hasExpress: EXPRESS.length > 0, toUserid, log, name: NAME });
-    outbox.start();
+    startOutbox();
   }
 
   // Stop this identity only: its timers, outbox, profile watch, web view and Peer
@@ -449,7 +487,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     for (const w of wakers) w();
     wakers.clear();
     stopP = (async () => {
-      for (const t of timers) clearInterval(t);
+      for (const t of timers) clearInterval(t); // also clears the mailbox timeout
       try { outbox?.stop(); } catch {}
       try { profileWatch?.stop(); } catch {}
       try { await web?.close(); } catch {}

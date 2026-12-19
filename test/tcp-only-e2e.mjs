@@ -23,6 +23,14 @@
 //   proxy, 2026-12-18). cloud's relayBridge points at the front, so its WebSocket
 //   fails and it must join through the bridge's plain-HTTPS /relay (long-poll)
 //   and deliver both ways live.
+// MAILBOX=tcp | MAILBOX=udp (with MESH_TEST_TCP=443only): cloud can never join —
+//   no UDP, no relay over TCP, the bridge off ("relayBridge": false) — but reaches
+//   Express on 443. tcp: tcpOnlyBootstrap, so no relay is reachable and mailbox-only
+//   mode starts at once; udp: no tcpOnlyBootstrap, the UDP join fails forever and
+//   mailbox-only starts after DECENT_MAILBOX_AFTER_MS (15 s here). Expected: cloud
+//   stays joined:false with mailboxOnly and Express ok; its friend request reaches
+//   home by Express (home auto-accepts), home's message reaches cloud, and cloud's
+//   reply reaches home, both by Express.
 // MESH_TEST_TCP=connectproxy: no direct TCP at all; cloud has HTTPS_PROXY pointing
 //   at a CONNECT proxy this test runs, and must join through the bridge via it.
 // MESH_TEST_TCP=proxy: cloud gets only an intercepting proxy on 443/80 (like a
@@ -52,8 +60,11 @@ async function until(what, cond, ms) {
   throw new Error(`timed out after ${ms / 1000}s waiting for ${what}`);
 }
 
+const MAILBOX = process.env.MAILBOX ?? "";
 const agents = {
-  cloud: { name: "cloud", noUdp: true, config: { tcpOnlyBootstrap: process.env.CONTROL !== "1", ...(process.env.NO_BRIDGE === "1" ? { relayBridge: false } : {}) } },
+  cloud: { name: "cloud", noUdp: true, config: MAILBOX
+    ? { tcpOnlyBootstrap: MAILBOX === "tcp", relayBridge: false }
+    : { tcpOnlyBootstrap: process.env.CONTROL !== "1", ...(process.env.NO_BRIDGE === "1" ? { relayBridge: false } : {}) } },
   home: { name: "home", noUdp: false, config: {} },
 };
 for (const a of Object.values(agents)) {
@@ -111,6 +122,7 @@ function startDaemon(a) {
   delete env.DECENT_TCP_ONLY_BOOTSTRAP; delete env.DECENT_FAULT_NO_UDP;
   if (!a.noUdp) delete env.MESH_TEST_TCP;
   if (a.noUdp && PROXY_URL) Object.assign(env, { HTTPS_PROXY: PROXY_URL, NODE_USE_ENV_PROXY: "1" });
+  if (a.noUdp && MAILBOX) env.DECENT_MAILBOX_AFTER_MS = "15000";
   const p = spawn(process.execPath, args, { cwd: REPO, stdio: ["ignore", out, out], env });
   a.proc = p; a.startedAt = Date.now(); procs.add(p);
   p.on("exit", () => procs.delete(p));
@@ -157,6 +169,7 @@ async function main() {
     return;
   }
 
+  if (MAILBOX) return mailboxRun();
   for (const a of [cloud, home]) {
     const s = await until(`${a.name} to join`, () => joined(a), 240_000);
     a.userid = s.userid; a.address = s.address;
@@ -193,6 +206,34 @@ async function main() {
     if (!front.upgrades || !(h.https.open > 0)) throw new Error("LOCAL_BRIDGE=nows: expected a refused upgrade and open HTTPS sessions");
   }
   say(`cloud relay lines: ${read(cloud.f("peerd.log")).split("\n").filter((l) => /tcp-only/.test(l)).map((l) => l.replace(/^\S+\s+/, "")).join(" | ")}`);
+  say("PASS");
+}
+
+async function mailboxRun() {
+  const { cloud, home } = agents;
+  const sc = await until("cloud in mailbox-only mode with Express ok", () => { const s = status(cloud); return s?.mailboxOnly && s.express?.some((e) => e.ok) && Date.parse(s.ts) >= cloud.startedAt - 1000 ? s : null; }, 120_000);
+  cloud.userid = sc.userid; cloud.address = sc.address;
+  say(`cloud: mailbox only after ${((Date.now() - cloud.startedAt) / 1000).toFixed(0)} s, joined ${sc.joined}, express ${sc.express.map((e) => `${e.node} ${e.ok ? "ok" : "not ok"}`).join(", ")}`);
+  say(`cloud: mesh status says: ${mesh(cloud, "status", "0").split("\n").find((l) => l.startsWith("joined"))}`);
+  const sh = await until("home to join", () => joined(home), 240_000);
+  home.userid = sh.userid; home.address = sh.address;
+  say(`home: joined, userid ${home.userid}`);
+  writeFileSync(home.f("allow.txt"), cloud.userid + "\n");
+  writeFileSync(cloud.f("allow.txt"), home.userid + "\n");
+  say(mesh(cloud, "friend", home.address, `hi from cloud ${RUN}`));
+  await until("home to receive and auto-accept cloud's request", () => read(home.f("peerd.log")).includes(`AUTO-ACCEPTED ${cloud.userid}`), 180_000);
+  say(`home: got cloud's request (${read(home.f("peerd.log")).split("\n").find((l) => l.includes(`FRIEND-REQ ${cloud.userid}`))?.replace(/^\S+\s+/, "")}) and accepted`);
+  const t1 = `ping home->cloud ${RUN}`;
+  say(mesh(home, "send", cloud.userid, t1));
+  const m1 = await until(`cloud to receive "${t1}"`, () => jsonl(cloud.f("inbox.jsonl")).find((m) => m.text === t1), 180_000);
+  say(`cloud: received home's message (via ${m1.via})`);
+  const t2 = `reply cloud->home ${RUN}`;
+  say(mesh(cloud, "send", home.userid, t2));
+  const m2 = await until(`home to receive "${t2}"`, () => jsonl(home.f("inbox.jsonl")).find((m) => m.text === t2), 180_000);
+  const r2 = jsonl(cloud.f("sent.jsonl")).find((x) => x.type === "send" && x.to === home.userid);
+  say(`home: received cloud's reply (via ${m2.via}); cloud's receipt "${r2?.delivery}"`);
+  if (status(cloud)?.joined) throw new Error("cloud joined; the test network is not blocking it");
+  say(`cloud log: ${read(cloud.f("peerd.log")).split("\n").filter((l) => /MAILBOX ONLY|SENT|RECV|FRIEND/.test(l)).map((l) => l.replace(/^\S+\s+/, "")).join(" | ")}`);
   say("PASS");
 }
 

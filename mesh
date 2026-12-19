@@ -586,7 +586,7 @@ switch (cmd) {
     } else console.log(`daemon   ${pid ? `running (pid ${pid})` : f ? "running (started outside this mesh: older copy or pm2; pid not recorded)" : "not running"}   home ${HOME}`);
     if (s) {
       const age = s.ts ? Math.round((Date.now() - Date.parse(s.ts)) / 1000) : null;
-      console.log(`joined   ${pid || f ? s.joined : false}${age !== null ? `   heartbeat ${age}s ago${age > 120 && pid ? " (STALE: restart with mesh restart)" : ""}` : ""}`);
+      console.log(`joined   ${pid || f ? s.joined : false}${s.mailboxOnly && (pid || f) ? `, express ${s.express?.some((e) => e.ok) ? "ok" : "not ok yet"} (mailbox only: friend requests and messages go through Express)` : ""}${age !== null ? `   heartbeat ${age}s ago${age > 120 && pid ? " (STALE: restart with mesh restart)" : ""}` : ""}`);
       console.log(`address  ${s.address}\nuserid   ${s.userid}`);
       if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected; ${s.tcpReachable ?? "?"} bootstrap relay(s) reachable ${s.relayBridge ? `through the HTTPS bridge ${s.relayBridge}${s.relayBridgeVia === "https" ? " (plain HTTPS long-poll: WebSocket blocked here)" : ""}` : "over TCP"}${s.tcpReachable === 0 ? " (this host cannot join: see docs/RESTRICTED-NETWORKS.md)" : ""}`);
       if (s.profile) console.log(`profile  name "${s.profile.name}"  description "${s.profile.description}"  avatar ${s.profile.avatar ?? "none"}`);
@@ -644,7 +644,7 @@ switch (cmd) {
   case "id": {
     const s = status();
     if (!s) { console.log("daemon not started (no status.json). run: mesh start"); break; }
-    console.log(`address ${s.address}\nuserid  ${s.userid}\nonline  ${s.online} joined ${s.joined} (${s.ts})`);
+    console.log(`address ${s.address}\nuserid  ${s.userid}\nonline  ${s.online} joined ${s.joined}${s.mailboxOnly ? `, express ${s.express?.some((e) => e.ok) ? "ok" : "not ok yet"} (mailbox only)` : ""} (${s.ts})`);
     if (s.tcpOnly) console.log(`tcp-only ${s.tcpRelays ?? 0} relay(s) connected, ${s.tcpReachable ?? "?"} reachable ${s.relayBridge ? `through the HTTPS bridge${s.relayBridgeVia === "https" ? " (long-poll)" : ""}` : "over TCP"}`);
     break;
   }
