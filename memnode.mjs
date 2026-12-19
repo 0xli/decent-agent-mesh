@@ -18,13 +18,20 @@
 //     client polls them; actions are calls.
 //   - Logs carry the userid only, never a key.
 //
-// The blob is the client's peer.save (decent-peer-tox-keypair-v1) plus a
-// "meshState" field with that SDK state and the profile. The SDK reads only
-// format/publicKey/secretKey from a peer.save, so the updated file still works
-// as an ordinary peer.save anywhere.
+// The blob is the client's peer.save (decent-peer-tox-keypair-v1), optionally
+// with a "meshState" field (that SDK state and the profile) from an earlier
+// session. At the end only the new meshState goes back: never the secret key;
+// the client merges it into its own peer.save. The SDK reads only
+// format/publicKey/secretKey from a peer.save, so the merged file still works as
+// an ordinary peer.save anywhere.
+//
+// The public key is derived from the secret key and must match: otherwise anyone
+// could open a session with someone else's public key and a random secret key,
+// hold that identity's slot and lock its owner out.
 //
 // No packet, friend rule or wire change: a Peer with the same options node.mjs uses.
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createPrivateKey, createPublicKey } from "node:crypto";
+import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadSdk } from "./node.mjs";
 import { deliverText } from "./outbox.mjs";
@@ -40,55 +47,83 @@ const STATE_FILES = {
   announceKey: "announce-data-key.json",
 };
 const MAX_EVENTS = 2000;
+// Events the owner would miss if the session ended (status changes are not counted).
+const COUNTED = new Set(["message", "friend-request"]);
+const X25519_PKCS8 = Buffer.from("302e020100300506032b656e04220420", "hex");
 
-/** Parse a peer.save blob (string or Buffer). Throws a message safe to show (never the key). */
+/** The X25519 (Tox/NaCl box) public key of a 32-byte secret key. */
+export function publicKeyOf(secretKey) {
+  const der = Buffer.concat([X25519_PKCS8, secretKey]);
+  try {
+    return createPublicKey(createPrivateKey({ key: der, format: "der", type: "pkcs8" })).export({ format: "der", type: "spki" }).subarray(-32);
+  } finally { der.fill(0); }
+}
+
+/**
+ * Parse a peer.save blob (string or Buffer) into {publicKey (hex), keyPair (Buffers), state}.
+ * Throws a message safe to show (never a key). The public key must be the one the
+ * secret key gives.
+ */
 export function parseBlob(raw) {
   let o;
   try { o = JSON.parse(Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw)); } catch { throw new Error("not a peer.save: not JSON"); }
-  if (!o || o.format !== KEY_FORMAT) throw new Error(`not a peer.save: format must be ${KEY_FORMAT}`);
+  if (!o || typeof o !== "object" || o.format !== KEY_FORMAT) throw new Error(`not a peer.save: format must be ${KEY_FORMAT}`);
   if (!HEX32.test(o.publicKey ?? "") || !HEX32.test(o.secretKey ?? "")) throw new Error("not a peer.save: publicKey and secretKey must be 32 bytes of hex");
-  const st = o.meshState && typeof o.meshState === "object" ? o.meshState : {};
-  return { doc: o, publicKey: o.publicKey.toLowerCase(), state: st };
+  const keyPair = { publicKey: Buffer.from(o.publicKey, "hex"), secretKey: Buffer.from(o.secretKey, "hex") };
+  delete o.secretKey;   // the string itself cannot be wiped; drop the reference
+  let derived;
+  try { derived = publicKeyOf(keyPair.secretKey); } catch { derived = null; }
+  if (!derived || !derived.equals(keyPair.publicKey)) {
+    keyPair.secretKey.fill(0);
+    throw new Error("not a peer.save: publicKey is not the public key of secretKey");
+  }
+  const st = o.meshState && typeof o.meshState === "object" && !Array.isArray(o.meshState) ? o.meshState : {};
+  return { publicKey: o.publicKey.toLowerCase(), keyPair, state: st };
 }
 
 function wipe(dir) {
   // Overwrite before unlinking: on tmpfs the pages are freed anyway, elsewhere
   // (tests on macOS) it keeps the old content from lingering in free blocks.
+  // Never through a symlink: only regular files this folder holds.
   for (const f of Object.values(STATE_FILES)) {
     const p = join(dir, f);
-    try { const n = statSync(p).size; writeFileSync(p, Buffer.alloc(n)); } catch {}
+    try { const st = lstatSync(p); if (st.isFile()) writeFileSync(p, Buffer.alloc(st.size)); } catch {}
   }
+  try { if (!lstatSync(dir).isDirectory()) return; } catch { return; }
   rmSync(dir, { recursive: true, force: true });
 }
 
 /**
  * @param {object} o
- * @param {string|Buffer} o.blob     the client's peer.save
+ * @param {string|Buffer} [o.blob]   the client's peer.save, or
+ * @param {object} [o.parsed]        parseBlob() of it (its keyPair is taken over and wiped at stop)
  * @param {string} o.scratchRoot     RAM-backed folder for the SDK's state files
  * @param {object[]} o.bootstrapNodes
  * @param {object[]} o.expressNodes
  * @param {(m:string)=>void} [o.log]
  * @param {boolean} [o.tcpOnly]
  */
-export function createMemoryIdentity({ blob, scratchRoot, bootstrapNodes, expressNodes, log = () => {}, tcpOnly = false }) {
-  const { doc, publicKey, state } = parseBlob(blob);
-  const keyPair = { publicKey: Buffer.from(doc.publicKey, "hex"), secretKey: Buffer.from(doc.secretKey, "hex") };
+export function createMemoryIdentity({ blob, parsed, scratchRoot, bootstrapNodes, expressNodes, log = () => {}, tcpOnly = false }) {
+  const { publicKey, keyPair, state } = parsed ?? parseBlob(blob);
   let profile = state.profile && typeof state.profile === "object" ? state.profile : {};
   if (validateProfile(profile).length) profile = {};
   let dir = null, peer = null, stopped = false, joined = false, sdk = null;
-  const events = [];   // {seq, ts, type, ...}
-  let seq = 0;
+  const events = [];   // {seq, ts, type, ...}, not yet acknowledged
+  let seq = 0, overflow = 0;
   const waiters = new Set();
   const push = (e) => {
     events.push({ seq: ++seq, ts: new Date().toISOString(), ...e });
-    if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS);
+    if (events.length > MAX_EVENTS) {
+      const cut = events.splice(0, events.length - MAX_EVENTS);
+      overflow += cut.filter((x) => COUNTED.has(x.type)).length;
+    }
     for (const w of waiters) w();
     waiters.clear();
   };
 
   async function start() {
     sdk = await loadSdk();
-    dir = mkdtempSync(join(scratchRoot, "s-"));
+    dir = mkdtempSync(join(scratchRoot, "s-"));   // mode 0700
     for (const [k, f] of Object.entries(STATE_FILES)) {
       if (typeof state[k] === "string") writeFileSync(join(dir, f), state[k], { mode: 0o600 });
     }
@@ -165,7 +200,10 @@ export function createMemoryIdentity({ blob, scratchRoot, bootstrapNodes, expres
     },
   };
 
-  /** Stop the identity, wipe its scratch folder; with `keep`, return the updated peer.save. */
+  /** Messages and friend requests the owner has not acknowledged yet (plus any cut by the event cap). */
+  const unread = () => events.filter((e) => COUNTED.has(e.type)).length + overflow;
+
+  /** Stop the identity, wipe its scratch folder; with `keep`, return the new meshState (no key). */
   async function stop({ keep = true } = {}) {
     if (stopped) return null;
     stopped = true;
@@ -178,7 +216,7 @@ export function createMemoryIdentity({ blob, scratchRoot, bootstrapNodes, expres
       for (const [k, f] of Object.entries(STATE_FILES)) {
         try { meshState[k] = readFileSync(join(dir, f), "utf8"); } catch { if (typeof state[k] === "string") meshState[k] = state[k]; }
       }
-      out = JSON.stringify({ ...doc, meshState }, null, 2) + "\n";
+      out = meshState;
     }
     if (dir) wipe(dir);
     events.length = 0;
@@ -186,5 +224,5 @@ export function createMemoryIdentity({ blob, scratchRoot, bootstrapNodes, expres
     return out;
   }
 
-  return { publicKey, start, stop, poll, status, friends: friendsView, actions, get stopped() { return stopped; }, get dir() { return dir; } };
+  return { publicKey, start, stop, poll, status, friends: friendsView, actions, unread, get stopped() { return stopped; }, get dir() { return dir; } };
 }

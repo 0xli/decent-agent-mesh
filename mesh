@@ -185,7 +185,11 @@ async function start(args) {
   if ((env.HTTPS_PROXY || env.https_proxy) && env.NODE_USE_ENV_PROXY === undefined) env.NODE_USE_ENV_PROXY = "1";
   // --via <url>: no local node; the identity runs in an HTTPS session on that bridge (session-client.mjs).
   if (via) {
-    if (!/^https?:\/\//.test(via)) throw new Error(`--via needs an https:// URL, not "${via}"`);
+    // The peer.save goes over this connection: https only, plain http just for a bridge on this machine.
+    let u = null;
+    try { u = new URL(via); } catch {}
+    const local = u && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+    if (!u || !(u.protocol === "https:" || (u.protocol === "http:" && local))) throw new Error(`--via needs an https:// URL (http:// only for localhost), not "${via}"`);
     if (!existsSync(P("peer.save"))) throw new Error(`no ${P("peer.save")}: put this identity's peer.save there (or mesh import <keyfile>) before mesh start --via`);
     env.MESH_VIA = via;
   }

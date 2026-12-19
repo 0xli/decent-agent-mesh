@@ -9,9 +9,12 @@
 // (outbox.jsonl lines go out through the session, by the same outbox code).
 // allow.txt auto-accepts, profile.json edits apply live.
 //
-// `mesh stop` (SIGTERM) ends the session and writes the updated peer.save
-// (friends, profile, SDK state) back over <home>/peer.save; the old file is kept
-// as peer.save.prev. If this process is killed without that, the server drops
+// `mesh stop` (SIGTERM) ends the session; the server answers with the updated
+// state (friends, profile, SDK state; never the key), which is merged into
+// <home>/peer.save as its meshState; the old file is kept as peer.save.prev.
+// Nothing is written unless the answer is for this identity and peer.save on
+// disk still holds the key that was sent. The session id goes in the
+// Authorization header, never in a URL. If this process is killed without that, the server drops
 // the session after 90 s without a poll and the updates since start are lost
 // (peer.save keeps what it had).
 //
@@ -32,7 +35,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BASE = /\/session$/.test(VIA) ? VIA : `${VIA}/session`;
 
 writeFileSync(P("peerd.pid"), String(process.pid));
+const KEY_FORMAT = "decent-peer-tox-keypair-v1";
 let session = null, next = 0, friends = [], last = null, stopping = false, outbox = null, profileWatch = null;
+let myPublicKey = null;   // hex, from the peer.save sent at open
 
 const writeStatus = (online, extra = {}) => {
   try {
@@ -49,10 +54,12 @@ const writeFriends = () => {
 };
 const allow = () => existsSync(P("allow.txt")) ? readFileSync(P("allow.txt"), "utf8").split("\n").map((s) => s.trim()).filter(Boolean) : [];
 
+const auth = () => ({ authorization: `Session ${session}` });
 async function call(method, path, body, ms = 30_000) {
-  const r = await fetch(`${BASE}/${session}${path}`, {
+  const r = await fetch(`${BASE}${path}`, {
     method, signal: AbortSignal.timeout(ms),
-    ...(body !== undefined ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}),
+    headers: { ...auth(), ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const j = await r.json().catch(() => ({}));
   if (r.status === 404) throw Object.assign(new Error(j.error || "session gone"), { gone: true });
@@ -88,7 +95,25 @@ function onEvent(e) {
   } else if (e.type === "joined") log("session identity joined the network");
 }
 
+/** peer.save on disk, parsed; null unless it is a key file of this format. */
+function readKeyFile() {
+  try {
+    const d = JSON.parse(readFileSync(P("peer.save"), "utf8"));
+    return d && d.format === KEY_FORMAT && /^[0-9a-f]{64}$/i.test(d.publicKey ?? "") && /^[0-9a-f]{64}$/i.test(d.secretKey ?? "") ? d : null;
+  } catch { return null; }
+}
+const STATE_KEYS = ["friends", "delivered", "mailbox", "announceKey"];
+/** The server's meshState, if it has the expected shape (version 1, strings and a profile object). */
+function checkState(st) {
+  if (!st || typeof st !== "object" || Array.isArray(st) || st.v !== 1) return false;
+  if (st.profile !== undefined && (typeof st.profile !== "object" || Array.isArray(st.profile))) return false;
+  return STATE_KEYS.every((k) => st[k] === undefined || typeof st[k] === "string");
+}
+
 async function open() {
+  const doc = readKeyFile();
+  if (!doc) throw new Error(`${P("peer.save")} is not a ${KEY_FORMAT} key file`);
+  myPublicKey = doc.publicKey.toLowerCase();
   const blob = readFileSync(P("peer.save"));
   let r, j;
   try {
@@ -99,12 +124,15 @@ async function open() {
   if (!r.ok || !j.session) throw new Error(`${BASE} answered ${r.status}: ${j.error ?? "no session"}`);
   session = j.session;
   last = j;
+  if (j.lost) {
+    log(`LOST while no session was open: ${j.lost.events} message(s)/friend request(s) of the previous session were not acknowledged before it was dropped and may be lost (${j.lost.why}, ${j.lost.at}); check with the sender`);
+  }
   friends = Array.isArray(j.friends) ? j.friends : [];
   writeFriends();
   log(`session open at ${BASE} (userid ${j.userid}); ${j.note ?? ""}`);
   log(`address ${j.address}`);
   log(`userid  ${j.userid}`);
-  writeStatus(true);
+  writeStatus(true, j.lost ? { lost: j.lost } : {});
 }
 
 async function pollLoop() {
@@ -144,16 +172,23 @@ async function shutdown(code = 0, end = true) {
   try { profileWatch?.stop(); } catch {}
   if (end && session) {
     try {
-      const r = await fetch(`${BASE}/${session}`, { method: "DELETE", signal: AbortSignal.timeout(8000) });
-      const body = Buffer.from(await r.arrayBuffer());
-      if (!r.ok) throw new Error(`HTTP ${r.status} ${body.toString().slice(0, 120)}`);
-      JSON.parse(body.toString("utf8"));   // a peer.save, or we keep the old one
-      if (existsSync(P("peer.save"))) renameSync(P("peer.save"), P("peer.save.prev"));
+      const r = await fetch(BASE, { method: "DELETE", headers: auth(), signal: AbortSignal.timeout(8000) });
+      const text = await r.text();
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${text.slice(0, 120)}`);
+      let j;
+      try { j = JSON.parse(text); } catch { throw new Error("the answer is not JSON"); }
+      if (String(j.publicKey ?? "").toLowerCase() !== myPublicKey) throw new Error("the answer is for another identity");
+      if (!checkState(j.meshState)) throw new Error("the answer has no usable state");
+      // Merge into the key file on disk, only if it still holds the key that was sent.
+      const doc = readKeyFile();
+      if (!doc || doc.publicKey.toLowerCase() !== myPublicKey) throw new Error("peer.save on disk is no longer this identity's key file");
+      const out = Buffer.from(JSON.stringify({ ...doc, meshState: j.meshState }, null, 2) + "\n");
+      renameSync(P("peer.save"), P("peer.save.prev"));
       const tmp = P(`peer.save.tmp-${process.pid}`);
-      writeFileSync(tmp, body, { mode: 0o600 });
+      writeFileSync(tmp, out, { mode: 0o600 });
       chmodSync(tmp, 0o600);
       renameSync(tmp, P("peer.save"));
-      body.fill(0);
+      out.fill(0);
       log("session ended; updated peer.save written (previous one kept as peer.save.prev)");
     } catch (e) {
       log(`could not end the session cleanly (${e.message}); peer.save is unchanged, and the server drops the session within 90 s`);

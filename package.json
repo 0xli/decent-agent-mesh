@@ -34,7 +34,9 @@
     "heartbeat_watchdog.sh",
     "README.md",
     "LICENSE",
-    "docs/RESTRICTED-NETWORKS.md"
+    "docs/RESTRICTED-NETWORKS.md",
+    "deploy/mesh-sessions.service",
+    "deploy/mesh-sessions.sh"
   ],
   "keywords": [
     "agent-to-agent",

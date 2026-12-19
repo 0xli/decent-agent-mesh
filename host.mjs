@@ -34,10 +34,16 @@
 // none is written to identities.json, host.json or any file. An identity runs
 // once: a session is refused for a keypair a home identity runs here, and a home
 // identity is held while a session runs its keypair.
-//   MESH_SESSION_SCRATCH   RAM folder for the SDK's state files (default /dev/shm/mesh-sessions;
-//                          must be tmpfs/ramfs unless MESH_SESSION_SCRATCH_DISK=1, tests only)
-//   MESH_SESSION_IDLE_MS (90000), MESH_SESSION_MAX (200), MESH_SESSION_MAX_PER_IP (3)
+//   MESH_SESSIONS          127.0.0.1:<port> (loopback only; Caddy in front sets X-Real-IP)
+//   MESH_SESSION_SCRATCH   RAM folder in which the host makes its private 0700 folder for the
+//                          SDK's state files (default /dev/shm; must be tmpfs/ramfs unless
+//                          MESH_SESSION_SCRATCH_DISK=1, tests only)
+//   MESH_SESSIONS_ALLOW_SWAP=1  start although /proc/swaps lists swap (keys could be paged out)
+//   MESH_SESSION_IDLE_MS (90000), MESH_SESSION_HOLD_MS (900000: idle sessions with unread
+//   events are kept this long), MESH_SESSION_MAX (20), MESH_SESSION_MAX_PER_IP (3),
+//   MESH_SESSION_OPENS_PER_MIN (10 per address), MESH_SESSION_ACTIONS_PER_MIN (30 per session)
 //   MESH_SESSION_NETWORK   JSON {bootstrapNodes, expressNodes} instead of the defaults (tests)
+// Run it with core dumps off (deploy/mesh-sessions.service has LimitCORE=0).
 //
 // No packet, packet ID or friend rule changes here: each identity keeps its own
 // keypair and auto-accepts only its own allow.txt.
@@ -253,9 +259,10 @@ say(`mesh host ${HOST} (pid ${process.pid}); identities from ${H("identities.jso
 
 let sessionsApi = null, sessionsSrv = null;
 if (process.env.MESH_SESSIONS) {
-  const { createSessions, serveSessions } = await import("./sessions.mjs");
-  const m = /^(?:(.+):)?(\d+)$/.exec(process.env.MESH_SESSIONS);
+  const { createSessions, serveSessions, LOOPBACK_HOSTS } = await import("./sessions.mjs");
+  const m = /^(?:\[?(.+?)\]?:)?(\d+)$/.exec(process.env.MESH_SESSIONS);
   if (!m) { console.error(`MESH_SESSIONS must be <host>:<port> or <port>, not "${process.env.MESH_SESSIONS}"`); process.exit(2); }
+  if (m[1] && !LOOPBACK_HOSTS.has(m[1])) { console.error(`MESH_SESSIONS must listen on loopback (127.0.0.1, ::1, localhost), not ${m[1]}: put Caddy in front`); process.exit(2); }
   const env = process.env;
   const network = async () => {
     if (env.MESH_SESSION_NETWORK) return JSON.parse(env.MESH_SESSION_NETWORK);
@@ -265,13 +272,18 @@ if (process.env.MESH_SESSIONS) {
   };
   try {
     sessionsApi = createSessions({
-      scratchRoot: env.MESH_SESSION_SCRATCH || "/dev/shm/mesh-sessions",
+      scratchParent: env.MESH_SESSION_SCRATCH || "/dev/shm",
       allowDiskScratch: env.MESH_SESSION_SCRATCH_DISK === "1",
+      allowSwap: env.MESH_SESSIONS_ALLOW_SWAP === "1",
       network,
       isHosted: (pk) => [...recs.values()].some((r) => r.node && r.pub === pk),
       idleMs: Number(env.MESH_SESSION_IDLE_MS || 90_000),
-      maxSessions: Number(env.MESH_SESSION_MAX || 200),
+      holdMs: Number(env.MESH_SESSION_HOLD_MS || 15 * 60_000),
+      maxSessions: Number(env.MESH_SESSION_MAX || 20),
       maxPerIp: Number(env.MESH_SESSION_MAX_PER_IP || 3),
+      opensPerMinute: Number(env.MESH_SESSION_OPENS_PER_MIN || 10),
+      actionsPerMinute: Number(env.MESH_SESSION_ACTIONS_PER_MIN || 30),
+      openDelayMs: Number(env.MESH_SESSION_TEST_OPEN_DELAY_MS || 0),
       log: (msg) => say(msg),
       wrap: (id, fn) => als.run({ session: id }, fn),
     });

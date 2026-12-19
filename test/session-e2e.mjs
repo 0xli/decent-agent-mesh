@@ -12,7 +12,9 @@
 // Expected: gemini befriends home, a message each way arrives, `mesh stop` writes
 // back a peer.save whose meshState has home as a friend, nothing of gemini's key
 // is left on the bridge side, and a second session from the returned file still
-// has the friend and can send.
+// has the friend and can send. Last, gemini stops polling while home sends: the
+// bridge keeps the session for the unread message (MESH_SESSION_HOLD_MS), then
+// drops it and tells gemini's next session that one message was lost.
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,7 +58,8 @@ const friendOf = (a, userid) => { try { return JSON.parse(read(a.f("friends.json
 async function main() {
   say(`scratch ${ROOT}; run ${RUN}`);
   const host = spawn(process.execPath, [join(REPO, "host.mjs")], { cwd: REPO, stdio: ["ignore", openSync(join(BR, "host.out"), "a"), openSync(join(BR, "host.out"), "a")],
-    env: { ...process.env, HOME: BR, MESH_HOST_DIR: join(BR, "host"), MESH_SESSIONS: `127.0.0.1:${PORT}`, MESH_SESSION_SCRATCH: SCRATCH, MESH_SESSION_SCRATCH_DISK: "1" } });
+    env: { ...process.env, HOME: BR, MESH_HOST_DIR: join(BR, "host"), MESH_SESSIONS: `127.0.0.1:${PORT}`, MESH_SESSION_SCRATCH: SCRATCH, MESH_SESSION_SCRATCH_DISK: "1",
+      MESH_SESSION_IDLE_MS: "8000", MESH_SESSION_HOLD_MS: "25000" } });
   procs.push(host);
   const hd = spawn(process.execPath, [join(REPO, "peerd.mjs")], { cwd: REPO, stdio: ["ignore", openSync(home.f("peerd.log"), "a"), openSync(home.f("peerd.log"), "a")],
     env: { ...process.env, DECENT_PEER_HOME: home.home, AGENT_NAME: "home", DECENT_EXPRESS_PUSH_REGISTER: "0" } });
@@ -96,7 +99,7 @@ async function main() {
   if (!JSON.stringify(list).includes(home.userid)) throw new Error("returned peer.save does not list home as a friend");
   say(`gemini: peer.save written back (${Object.keys(back.meshState).join(", ")}); home is in its friends; peer.save.prev kept: ${existsSync(gem.f("peer.save.prev"))}`);
   await sleep(500);
-  const left = readdirSync(SCRATCH);
+  const left = readdirSync(SCRATCH).flatMap((d) => readdirSync(join(SCRATCH, d)).filter((n) => n !== "owner.pid"));
   const withKey = files(BR).concat(files(SCRATCH)).filter((p) => read(p).includes(SECRET));
   say(`bridge side: scratch entries left ${left.length}; files with gemini's secret key ${withKey.length}`);
   if (left.length || withKey.length) throw new Error(`bridge kept something: ${[...left, ...withKey].join(", ")}`);
@@ -108,7 +111,25 @@ async function main() {
   say(mesh(gem, "send", home.userid, text));
   const m = await until(`home to receive "${text}"`, () => jsonl(home.f("inbox.jsonl")).find((x) => x.text === text), 180_000);
   say(`second session: home received (via ${m.via})`);
+
+  // gemini stops polling (SIGSTOP) while home sends: kept for the unread message, then dropped and counted.
+  const pid = status(gem).pid;
+  process.kill(pid, "SIGSTOP");
+  const lostText = `while away ${RUN}`;
+  say(`gemini paused; ${mesh(home, "send", gem.userid, lostText)}`);
+  const hostOut = () => read(join(BR, "host.out"));
+  await until("the bridge to hold the idle session for its unread message", () => /idle, kept for its 1 unread/.test(hostOut()), 60_000);
+  say("bridge: idle session kept for its unread message");
+  await until("the bridge to drop it after the hold", () => /unread message\(s\)\/request\(s\) lost/.test(hostOut()), 60_000);
+  say("bridge: dropped after the hold, 1 unread message counted as lost");
+  process.kill(pid, "SIGCONT");
+  await until("gemini's client to see the session is gone", () => read(gem.f("peerd.log")).includes("SESSION LOST"), 60_000);
+  say(mesh(gem, "start", "--via", VIA));
+  await until("the next session to report the loss", () => /LOST while no session was open: 1 message/.test(read(gem.f("peerd.log"))), 20_000);
+  say(`next session: ${read(gem.f("peerd.log")).split("\n").find((l) => l.includes("LOST while")).replace(/^\[[^\]]*\] /, "")}`);
   say(mesh(gem, "stop"));
+  const polls = (read(gem.f("peerd.log")).match(/poll failed/g) ?? []).length;
+  say(`gemini's poll failures over the run: ${polls}`);
   say("PASS");
 }
 

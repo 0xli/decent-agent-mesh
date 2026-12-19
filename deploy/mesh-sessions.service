@@ -1,0 +1,38 @@
+# systemd unit for a mesh host that serves the HTTPS session API (sessions.mjs).
+# Session identities live in this process's memory only, so:
+#   - core dumps are off (LimitCORE=0): a dump would write keys to disk;
+#   - the host refuses to start while swap is on (unless MESH_SESSIONS_ALLOW_SWAP=1);
+#   - the SDK's state files go to a private 0700 folder under /dev/shm (tmpfs).
+# The API listens on loopback; Caddy in front terminates TLS and sets the address:
+#   handle /session* {
+#     reverse_proxy 127.0.0.1:8790 { header_up X-Real-IP {remote_host} }
+#   }
+# and keeps the Authorization header out of its logs (Caddy does not log it by default).
+#
+# Install: npm i -g @decentnetwork/agent-mesh; useradd -r -m -d /var/lib/mesh-sessions mesh;
+# copy this file to /etc/systemd/system/; adjust ExecStart to `npm root -g`; systemctl enable --now mesh-sessions
+[Unit]
+Description=agent-mesh host with the HTTPS session API (identities in memory)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mesh
+Group=mesh
+Environment=HOME=/var/lib/mesh-sessions
+Environment=MESH_SESSIONS=127.0.0.1:8790
+Environment=MESH_SESSION_SCRATCH=/dev/shm
+ExecStart=/usr/bin/node /usr/lib/node_modules/@decentnetwork/agent-mesh/host.mjs
+Restart=on-failure
+RestartSec=5
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mesh-sessions /dev/shm
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target
