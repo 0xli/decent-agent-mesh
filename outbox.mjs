@@ -46,6 +46,63 @@ const isJson = (s) => { try { JSON.parse(s); return true; } catch { return false
 const newDeliveryId = () => `${Date.now().toString(36)}-${randomBytes(9).toString("base64url")}`;
 
 /**
+ * Send one text to a friend and say what became of it: the delivery logic of the
+ * outbox, also used by the session API (sessions.mjs). Throws when it should be
+ * retried (or, with .permanent, never).
+ */
+export async function deliverText({ peer, to, text, deliveryId, hasExpress, cfg = OUTBOX_DEFAULTS, log = () => {} }) {
+  if (!text) throw permanent("empty text");
+  const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
+  if (!f) throw permanent(`Not a friend: ${to}`);
+  // Our request is out and the friend has never come online: a message now would be dropped by
+  // the other side. Wait (with back-off) for the accept. (Not `acceptedAt`: some SDK paths mark a
+  // friend online without setting it, and such a friend must still get Express mail later.)
+  if (f.status === "requested") throw new Error("waiting for the friend to accept the request");
+  const id = f.pubkey;
+  if ((f.protoVersion ?? 0) >= 2) {
+    // A JS peer that speaks the delivery envelope: we can ask for an ACK, and the receiving SDK
+    // drops a second copy with the same deliveryId.
+    if (f.status === "online") {
+      try {
+        await peer.sendTextUntilAck(id, text, { deliveryId, timeoutMs: cfg.ackTimeoutMs, retryIntervalMs: cfg.ackRetryMs });
+        return "acked";
+      } catch (e) {
+        if (!hasExpress) throw e;
+        log(`no ACK from ${id} within ${cfg.ackTimeoutMs / 1000}s (${e.message}); posting to Express`);
+      }
+    }
+    if (!hasExpress) throw new Error("friend is offline and no Express node is configured");
+    await peer.sendTextViaExpress(id, text, { deliveryId });
+    return "offline";
+  }
+  // A Beagle phone app, a native group server, or a peer whose protocol version is not known yet:
+  // the SDK picks live or Express itself, and waits for the transport ACK of a live send.
+  const r = await peer.sendText(id, text, { deliveryId });
+  const delivery = r?.delivery ?? "accepted";
+  if (delivery !== "accepted") return delivery;
+  // "accepted" = handed to a live session, but no transport ACK came back within the SDK's window.
+  // A session that looks up and carries nothing loses every such message without a trace (a
+  // tcp-only agent behind the relay bridge and a native friend, 2026-12-12), so this is reported as
+  // unconfirmed and a copy goes to Express as well. The copy carries the same deliveryId: an SDK
+  // receiver that reads the delivery envelope drops whichever copy comes second. A friend below
+  // protocol 2 gets plain text either way (no id to de-duplicate on), so it may show the message
+  // twice if the live copy did arrive and only its ACK was lost; a lost message is the worse failure.
+  // Never retried: a retry would send the live copy again.
+  if (!hasExpress) {
+    log(`no transport ACK from ${id}; unconfirmed, and no Express node is configured for a copy`);
+    return "unconfirmed";
+  }
+  try {
+    await peer.sendTextViaExpress(id, text, { deliveryId });
+    log(`no transport ACK from ${id}; unconfirmed, a copy was posted to Express`);
+    return "unconfirmed+offline";
+  } catch (e) {
+    log(`no transport ACK from ${id}; unconfirmed, and the Express copy failed: ${e?.message ?? e}`);
+    return "unconfirmed";
+  }
+}
+
+/**
  * @param {object} o
  * @param {object} o.peer        a started @decentnetwork/peer Peer (or a test double)
  * @param {string} o.home        the agent directory (DECENT_PEER_HOME)
@@ -131,57 +188,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     if (changed) save();
   }
 
-  async function sendText(to, text, deliveryId) {
-    if (!text) throw permanent("empty text");
-    const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
-    if (!f) throw permanent(`Not a friend: ${to}`);
-    // Our request is out and the friend has never come online: a message now would be dropped by
-    // the other side. Wait (with back-off) for the accept. (Not `acceptedAt`: some SDK paths mark a
-    // friend online without setting it, and such a friend must still get Express mail later.)
-    if (f.status === "requested") throw new Error("waiting for the friend to accept the request");
-    const id = f.pubkey;
-    if ((f.protoVersion ?? 0) >= 2) {
-      // A JS peer that speaks the delivery envelope: we can ask for an ACK, and the receiving SDK
-      // drops a second copy with the same deliveryId.
-      if (f.status === "online") {
-        try {
-          await peer.sendTextUntilAck(id, text, { deliveryId, timeoutMs: cfg.ackTimeoutMs, retryIntervalMs: cfg.ackRetryMs });
-          return "acked";
-        } catch (e) {
-          if (!hasExpress) throw e;
-          log(`no ACK from ${id} within ${cfg.ackTimeoutMs / 1000}s (${e.message}); posting to Express`);
-        }
-      }
-      if (!hasExpress) throw new Error("friend is offline and no Express node is configured");
-      await peer.sendTextViaExpress(id, text, { deliveryId });
-      return "offline";
-    }
-    // A Beagle phone app, a native group server, or a peer whose protocol version is not known yet:
-    // the SDK picks live or Express itself, and waits for the transport ACK of a live send.
-    const r = await peer.sendText(id, text, { deliveryId });
-    const delivery = r?.delivery ?? "accepted";
-    if (delivery !== "accepted") return delivery;
-    // "accepted" = handed to a live session, but no transport ACK came back within the SDK's window.
-    // A session that looks up and carries nothing loses every such message without a trace (a
-    // tcp-only agent behind the relay bridge and a native friend, 2026-12-12), so this is reported as
-    // unconfirmed and a copy goes to Express as well. The copy carries the same deliveryId: an SDK
-    // receiver that reads the delivery envelope drops whichever copy comes second. A friend below
-    // protocol 2 gets plain text either way (no id to de-duplicate on), so it may show the message
-    // twice if the live copy did arrive and only its ACK was lost; a lost message is the worse failure.
-    // Never retried: a retry would send the live copy again.
-    if (!hasExpress) {
-      log(`no transport ACK from ${id}; unconfirmed, and no Express node is configured for a copy`);
-      return "unconfirmed";
-    }
-    try {
-      await peer.sendTextViaExpress(id, text, { deliveryId });
-      log(`no transport ACK from ${id}; unconfirmed, a copy was posted to Express`);
-      return "unconfirmed+offline";
-    } catch (e) {
-      log(`no transport ACK from ${id}; unconfirmed, and the Express copy failed: ${e?.message ?? e}`);
-      return "unconfirmed";
-    }
-  }
+  const sendText = (to, text, deliveryId) => deliverText({ peer, to, text, deliveryId, hasExpress, cfg, log });
 
   async function execute(job) {
     const { cmd } = job;

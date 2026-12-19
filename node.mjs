@@ -82,11 +82,11 @@ export const DEFAULT_BOOTSTRAPS = Object.freeze([
 // NO default: without expressNodes a message to an offline friend cannot be stored.
 // Read the live list the Beagle apps use; fall back to the node it listed on 2026-11-12.
 const SERVERS_URL = "https://beagle.chat/assets/bgservers.json";
-const EXPRESS_FALLBACK = [{ host: "lens.beagle.chat", port: 443, pk: "ECbs4GxwGzxGerNkmqDJFibEmevu8jAXqAZtikccvD95" }];
+export const EXPRESS_FALLBACK = [{ host: "lens.beagle.chat", port: 443, pk: "ECbs4GxwGzxGerNkmqDJFibEmevu8jAXqAZtikccvD95" }];
 // One read per 10 minutes for every identity in this process (it is the same file for all).
 const CACHE_MS = 10 * 60_000;
 let serversCache = null;
-function readServers() {
+export function readServers() {
   if (!serversCache || Date.now() - serversCache.at > CACHE_MS) {
     serversCache = { at: Date.now(), p: (async () => {
       try { return { data: await (await fetch(SERVERS_URL, { signal: AbortSignal.timeout(8000) })).json() }; }

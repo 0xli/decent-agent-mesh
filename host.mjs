@@ -28,13 +28,24 @@
 // What is still shared: the event loop (a blocking identity delays all) and the
 // memory of the process.
 //
+// Session API (sessions.mjs), with MESH_SESSIONS=<host>:<port>: identities that
+// live only in memory, for clients that can make plain HTTPS requests and nothing
+// else. Each runs while its owner polls and goes back to the owner at the end;
+// none is written to identities.json, host.json or any file. An identity runs
+// once: a session is refused for a keypair a home identity runs here, and a home
+// identity is held while a session runs its keypair.
+//   MESH_SESSION_SCRATCH   RAM folder for the SDK's state files (default /dev/shm/mesh-sessions;
+//                          must be tmpfs/ramfs unless MESH_SESSION_SCRATCH_DISK=1, tests only)
+//   MESH_SESSION_IDLE_MS (90000), MESH_SESSION_MAX (200), MESH_SESSION_MAX_PER_IP (3)
+//   MESH_SESSION_NETWORK   JSON {bootstrapNodes, expressNodes} instead of the defaults (tests)
+//
 // No packet, packet ID or friend rule changes here: each identity keeps its own
 // keypair and auto-accepts only its own allow.txt.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { alive, createNode, homeHolder, loadSdk } from "./node.mjs";
+import { alive, createNode, DEFAULT_BOOTSTRAPS, EXPRESS_FALLBACK, homeHolder, loadSdk, readServers } from "./node.mjs";
 
 export const DEFAULT_HOST_DIR = join(homedir(), ".decent-mesh-host");
 const HOST = resolve(process.env.MESH_HOST_DIR || DEFAULT_HOST_DIR);
@@ -106,6 +117,7 @@ function launch(rec, entry) {
   }
   const holder = homeHolder(home);
   if (holder) return hold(rec, holder, 30_000);
+  { const pk = publicKeyOf(home); if (pk && sessionsApi?.hosts(pk)) return hold(rec, "an HTTPS session runs this keypair now", 30_000); }
   writeJson(join(home, "peerd.host"), { pid: process.pid, host: HOST, name: rec.name, ts: now() });
   writeJson(join(home, "hosted.json"), { host: HOST, name: rec.name });
   const gen = ++rec.gen;
@@ -204,6 +216,7 @@ process.on("uncaughtException", (e) => {
     return;
   }
   const ctx = als.getStore();
+  if (ctx?.session && sessionsApi) { sessionsApi.crash(ctx.session, e); return; }
   const rec = ctx && recs.get(ctx.name);
   if (rec) { crash(rec, ctx.gen, e); return; }
   say(`uncaughtException (no identity to blame; every identity keeps running): ${e?.stack ?? e}`);
@@ -218,6 +231,7 @@ const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(tick);
+  if (sessionsApi) { say(`ending ${sessionsApi.sessions.size} HTTPS session(s); their updates since the last DELETE are lost`); try { sessionsSrv?.close(); await sessionsApi.close(); } catch {} }
   say(`stopping ${[...recs.values()].filter((r) => r.node).length} identit(ies)`);
   await Promise.all([...recs.values()].map(async (r) => {
     const node = r.node;
@@ -236,5 +250,34 @@ process.on("SIGTERM", shutdown);
 
 await loadSdk();
 say(`mesh host ${HOST} (pid ${process.pid}); identities from ${H("identities.json")}`);
+
+let sessionsApi = null, sessionsSrv = null;
+if (process.env.MESH_SESSIONS) {
+  const { createSessions, serveSessions } = await import("./sessions.mjs");
+  const m = /^(?:(.+):)?(\d+)$/.exec(process.env.MESH_SESSIONS);
+  if (!m) { console.error(`MESH_SESSIONS must be <host>:<port> or <port>, not "${process.env.MESH_SESSIONS}"`); process.exit(2); }
+  const env = process.env;
+  const network = async () => {
+    if (env.MESH_SESSION_NETWORK) return JSON.parse(env.MESH_SESSION_NETWORK);
+    const { data } = await readServers();
+    const express = (data.expressNodes ?? []).map((n) => ({ host: n.ipv4 ?? n.host, port: Number(n.port), pk: n.publicKey ?? n.pk })).filter((n) => n.host && n.port && n.pk);
+    return { bootstrapNodes: DEFAULT_BOOTSTRAPS.map((n) => ({ ...n })), expressNodes: express.length ? express : EXPRESS_FALLBACK };
+  };
+  try {
+    sessionsApi = createSessions({
+      scratchRoot: env.MESH_SESSION_SCRATCH || "/dev/shm/mesh-sessions",
+      allowDiskScratch: env.MESH_SESSION_SCRATCH_DISK === "1",
+      network,
+      isHosted: (pk) => [...recs.values()].some((r) => r.node && r.pub === pk),
+      idleMs: Number(env.MESH_SESSION_IDLE_MS || 90_000),
+      maxSessions: Number(env.MESH_SESSION_MAX || 200),
+      maxPerIp: Number(env.MESH_SESSION_MAX_PER_IP || 3),
+      log: (msg) => say(msg),
+      wrap: (id, fn) => als.run({ session: id }, fn),
+    });
+    sessionsSrv = await serveSessions(sessionsApi, { host: m[1] || "127.0.0.1", port: Number(m[2]) });
+    say(`HTTPS session API on http://${m[1] || "127.0.0.1"}:${m[2]}/session (put TLS in front of it)`);
+  } catch (e) { console.error(`session API not started: ${e.message}`); process.exit(2); }
+}
 reconcile();
 const tick = setInterval(reconcile, 1000);

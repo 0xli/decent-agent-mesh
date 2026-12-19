@@ -4,6 +4,8 @@
 // connection and does the actual P2P I/O. Safe to call from any Claude turn.
 //
 //   mesh start [--web] [--port N] run the daemon in the background (log: <home>/peerd.log)
+//   mesh start --via <url>        no local node: run this identity in an HTTPS session on that bridge
+//                                 (for hosts with plain HTTPS only); mesh stop writes peer.save back
 //   mesh stop | restart           stop / restart that daemon
 //   mesh status                   is it running, joined, who am I, what friends see
 //   mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none]
@@ -29,7 +31,8 @@
 //                                 "Download key file") as this identity's peer.save
 //
 // Several identities in one process (a mesh host, host.mjs):
-//   mesh host start | stop | daemon | list [--json]
+//   mesh host start [--sessions <host:port>] | stop | daemon | list [--json]
+//                                 --sessions (or MESH_SESSIONS): also serve the HTTPS session API
 //   mesh host add <name> [--home <dir>] [--web <port>]   mesh host remove <name>
 //   mesh --id <name> <command>    any command above, for that hosted identity (or MESH_ID=<name>);
 //                                 `mesh --id <name> stop` stops that identity only
@@ -166,9 +169,10 @@ const port = (v, dflt) => {
 
 // Throws when the daemon cannot be started (the CLI prints it and exits 1; `mesh mcp` reports it).
 async function start(args) {
-  const o = flags(args, { web: "bool", port: "value" });
+  const o = flags(args, { web: "bool", port: "value", via: "value" });
   const h = hosted();
   if (h) return startHosted(h, o);
+  const via = o.via ?? process.env.MESH_VIA;
   const pid = daemonPid();
   if (pid) { console.log(`already running (pid ${pid}) for ${HOME}`); return; }
   const f = foreignDaemon();
@@ -179,8 +183,14 @@ async function start(args) {
   // Behind an HTTPS proxy, let Node's fetch and WebSocket use it (Node 24+), so
   // the relay bridge and the offline mailbox can get out (RESTRICTED-NETWORKS.md).
   if ((env.HTTPS_PROXY || env.https_proxy) && env.NODE_USE_ENV_PROXY === undefined) env.NODE_USE_ENV_PROXY = "1";
+  // --via <url>: no local node; the identity runs in an HTTPS session on that bridge (session-client.mjs).
+  if (via) {
+    if (!/^https?:\/\//.test(via)) throw new Error(`--via needs an https:// URL, not "${via}"`);
+    if (!existsSync(P("peer.save"))) throw new Error(`no ${P("peer.save")}: put this identity's peer.save there (or mesh import <keyfile>) before mesh start --via`);
+    env.MESH_VIA = via;
+  }
   const log = openSync(P("peerd.log"), "a");
-  const p = spawn(process.execPath, [join(HERE, "peerd.mjs")], { cwd: HERE, env, detached: true, stdio: ["ignore", log, log] });
+  const p = spawn(process.execPath, [join(HERE, via ? "session-client.mjs" : "peerd.mjs")], { cwd: HERE, env, detached: true, stdio: ["ignore", log, log] });
   p.unref();
   // Wait for the daemon to claim the pid file (or die trying).
   for (let i = 0; i < 50; i++) {
@@ -202,6 +212,13 @@ async function start(args) {
       const why = rd("peerd.log").split("\n").reverse().find((l) => l.includes("web view not started"));
       console.error(why ? why.replace(/^\[[^\]]*\] /, "") : "web view: not confirmed yet; see mesh status");
     }
+  }
+  if (via) {
+    let s = null;
+    for (let i = 0; i < 300 && alive(p.pid) && !(s?.pid === p.pid && (s.online || s.error)); i++) { await sleep(100); s = status(); }
+    if (!alive(p.pid) || s?.error) throw new Error(`session not opened: ${s?.error ?? "the session client exited"}; last log lines:\n` + rd("peerd.log").trimEnd().split("\n").slice(-5).join("\n"));
+    console.log(`identity ${s?.userid ?? "?"} runs in an HTTPS session at ${via}.\nmesh friend / send / inbox / status work as usual. End it with mesh stop: that writes the updated peer.save back.\nIf this machine stops polling for 90 s the session is dropped and changes since start are lost.`);
+    return;
   }
   console.log("joining the network takes 10-60 s; check with: mesh status");
 }
@@ -240,7 +257,7 @@ async function stop() {
   if (f) { console.error(foreignMsg(f).replace(" before\nmesh start", "").replace(", or two daemons would send every message twice", "")); process.exit(1); }
   if (!pid) { try { unlinkSync(P("peerd.pid")); } catch {} console.log(`not running (${HOME})`); return true; }
   process.kill(pid, "SIGTERM");
-  for (let i = 0; i < 100 && alive(pid); i++) await sleep(100);
+  for (let i = 0; i < 150 && alive(pid); i++) await sleep(100);
   if (alive(pid)) { process.kill(pid, "SIGKILL"); await sleep(300); }
   try { if (Number(rd("peerd.pid")) === pid) unlinkSync(P("peerd.pid")); } catch {}
   console.log(`stopped (pid ${pid})`);
@@ -461,6 +478,8 @@ async function hostCmd(args) {
       if (hp) { console.log(`host already running (pid ${hp}) for ${HOST_DIR}`); return; }
       mkdirSync(HOST_DIR, { recursive: true, mode: 0o700 });
       const env = { ...process.env, MESH_HOST_DIR: HOST_DIR };
+      const so = flags(rest, { sessions: "value" });
+      if (so.sessions) env.MESH_SESSIONS = so.sessions;
       if ((env.HTTPS_PROXY || env.https_proxy) && env.NODE_USE_ENV_PROXY === undefined) env.NODE_USE_ENV_PROXY = "1";
       const log = openSync(HF("host.log"), "a");
       const p = spawn(process.execPath, [join(HERE, "host.mjs")], { cwd: HERE, env, detached: true, stdio: ["ignore", log, log] });
