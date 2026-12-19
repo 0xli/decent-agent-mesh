@@ -103,6 +103,26 @@ export async function deliverText({ peer, to, text, deliveryId, hasExpress, cfg 
 }
 
 /**
+ * Fix where a first-ever outbox starts, now: the outbox.jsonl lines that exist at
+ * this moment are history and are skipped; every line written after it is sent.
+ * Daemons call this as they start, before `mesh start` returns (before they claim
+ * peerd.pid), because the outbox itself may start much later (after the join, the
+ * mailbox fallback, or a session's first poll) and would otherwise skip commands
+ * written in between. Does nothing once the outbox has state.
+ */
+export function pinOutboxStart(home, log = () => {}) {
+  const STATE = join(home, ".outbox.state.json"), CURSOR = join(home, ".outbox.cursor");
+  if (existsSync(STATE) || existsSync(CURSOR)) return;
+  let n = 0;
+  try { n = readFileSync(join(home, "outbox.jsonl"), "utf8").split("\n").filter(Boolean).length; } catch {}
+  const tmp = `${STATE}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ cursor: n, queue: [] }));
+  renameSync(tmp, STATE);
+  writeFileSync(CURSOR, String(n));
+  log(`outbox: first run; ${n ? `the ${n} line(s) already in outbox.jsonl are history and are not sent; ` : ""}commands from line ${n} on are sent`);
+}
+
+/**
  * @param {object} o
  * @param {object} o.peer        a started @decentnetwork/peer Peer (or a test double)
  * @param {string} o.home        the agent directory (DECENT_PEER_HOME)
@@ -143,6 +163,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     const n = readLines().length;
     let cursor = n;
     if (existsSync(CURSOR)) cursor = Math.min(Math.max(0, Number(readFileSync(CURSOR, "utf8")) || 0), n);
+    else if (n) log(`outbox: first run; the ${n} line(s) already in outbox.jsonl are history and are not sent`);
     return { cursor, queue: [] };
   }
 
@@ -184,6 +205,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       const job = { line, cmd, key: keyOf(cmd), attempts: 0, firstAt: Date.now(), nextAt: 0 };
       if (cmd.type === "send") job.deliveryId = newDeliveryId();
       state.queue.push(job);
+      log(`QUEUED ${label(job)}`);
     }
     if (changed) save();
   }

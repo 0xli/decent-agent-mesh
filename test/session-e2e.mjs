@@ -69,17 +69,23 @@ async function main() {
   procs.push(hd);
   await until("the session API", async () => { try { return (await fetch(`${VIA}/session`)).status === 405; } catch { return false; } }, 30_000);
 
+  const ha = await until("home's address", () => { const s = status(home); return s?.address ? s : null; }, 60_000);
+  home.userid = ha.userid; home.address = ha.address;
   say(mesh(gem, "start", "--via", VIA));
   const sg = status(gem);
   gem.userid = sg.userid; gem.address = sg.address;
   if (existsSync(gem.f("announce-data-key.json")) || existsSync(gem.f("peer.save.friends.json"))) throw new Error("gemini runs SDK files locally: not a session");
-  const sh = await until("home to join", () => { const s = status(home); return s?.joined ? s : null; }, 240_000);
-  home.userid = sh.userid; home.address = sh.address;
-  say(`gemini ${gem.userid} (session); home ${home.userid} (joined)`);
-
   writeFileSync(home.f("allow.txt"), gem.userid + "\n");
   writeFileSync(gem.f("allow.txt"), home.userid + "\n");
-  say(mesh(gem, "friend", home.address, `hi from gemini ${RUN}`));
+  // As Gemini's steps do: the friend request a few seconds after start, while the
+  // session's first poll is still held (the 0.4.2 outbox skipped such a line).
+  await sleep(5000);
+  const firstPollDone = /QUEUED|outbox started/.test(read(gem.f("peerd.log")));
+  say(`5 s after start (first poll ${firstPollDone ? "already answered" : "still held"}): ${mesh(gem, "friend", home.address, `hi from gemini ${RUN}`)}`);
+  await until("gemini's outbox to take the friend request", () => /QUEUED line 0 friend/.test(read(gem.f("peerd.log"))), 60_000);
+  say("gemini: outbox took the friend request (QUEUED line 0 friend)");
+  const sh = await until("home to join", () => { const s = status(home); return s?.joined ? s : null; }, 240_000);
+  say(`gemini ${gem.userid} (session); home ${home.userid} (joined: ${sh.joined})`);
   await until("home to accept gemini", () => read(home.f("peerd.log")).includes(`AUTO-ACCEPTED ${gem.userid}`), 240_000);
   say("home: accepted gemini's request");
   const f = await until("gemini to see home as a friend", () => { const x = friendOf(gem, home.userid); return x && x.status !== "requested" ? x : null; }, 240_000);

@@ -15,7 +15,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
-import { createOutbox } from "./outbox.mjs";
+import { createOutbox, pinOutboxStart } from "./outbox.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
 
@@ -172,6 +172,9 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
       ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE, relayBridgeVia: RELAY_BRIDGE_VIA } : {}) } : {}), ts: now() }, null, 2));
 
   async function start() {
+    // The outbox starts after the join (or the mailbox fallback); fix its first-run
+    // start now so commands written in between are sent (peerd.mjs does it even earlier).
+    try { pinOutboxStart(home, log); } catch (e) { log(`outbox: could not pin its start (${e.message})`); }
     const { Peer, carrierIdFromAddress } = await loadSdk();
     if (stopped) return;
 

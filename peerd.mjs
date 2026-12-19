@@ -34,6 +34,7 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createNode, homeHolder } from "./node.mjs";
+import { pinOutboxStart } from "./outbox.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
 mkdirSync(HOME, { recursive: true });
@@ -51,6 +52,9 @@ const PIDF = P("peerd.pid");
   const holder = homeHolder(HOME);
   if (holder) { console.error(`${holder}; not starting a second one`); process.exit(3); }
 }
+// The outbox starts later (after the join or the mailbox fallback); a command written
+// after `mesh start` returns must not be taken for history then.
+pinOutboxStart(HOME, log);
 writeFileSync(PIDF, String(process.pid));
 
 process.on("unhandledRejection", (e) => log(`unhandledRejection: ${e?.message ?? e}`));

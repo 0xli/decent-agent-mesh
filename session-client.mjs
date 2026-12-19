@@ -21,7 +21,7 @@
 // Needs fetch (Node 18+). No WebSocket, no UDP, no raw TCP.
 import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createOutbox } from "./outbox.mjs";
+import { createOutbox, pinOutboxStart } from "./outbox.mjs";
 import { watchProfile, readProfile, toUserInfo } from "./profile.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME;
@@ -34,6 +34,9 @@ const log = (m) => console.log(`[${now()}] ${m}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BASE = /\/session$/.test(VIA) ? VIA : `${VIA}/session`;
 
+// The outbox starts after the session's first poll (up to 40 s); pin its start now,
+// before `mesh start` returns, so a command written meanwhile is not taken for history.
+pinOutboxStart(HOME, log);
 writeFileSync(P("peerd.pid"), String(process.pid));
 const KEY_FORMAT = "decent-peer-tox-keypair-v1";
 let session = null, next = 0, friends = [], last = null, stopping = false, outbox = null, profileWatch = null;

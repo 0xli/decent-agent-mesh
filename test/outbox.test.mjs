@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createOutbox as create } from "../outbox.mjs";
+import { createOutbox as create, pinOutboxStart } from "../outbox.mjs";
 
 // Every pump a test starts is stopped afterwards, even when an assertion fails.
 const live = [];
@@ -340,4 +340,38 @@ test("mesh status summary counts the last 24 h of sends and flags unconfirmed on
   assert.equal(sentSummary(text, now), "6 text(s) in 24 h: 2 acked, 1 offline (on Express), 3 UNCONFIRMED (1 with a copy on Express)");
   assert.equal(sentSummary("", now), "");
   assert.equal(sentSummary(undefined, now), "");
+});
+
+test("a command written after the daemon started but before the outbox did is sent (first run)", async () => {
+  const h = home();
+  h.put({ type: "send", to: B, text: "history: before the daemon existed" });
+  const logs = [];
+  pinOutboxStart(h.dir, (m) => logs.push(m));             // the daemon starts (mesh start returns after this)
+  assert.match(logs.join("\n"), /1 line\(s\) already in outbox.jsonl are history/);
+  h.put({ type: "friend", to: C, hello: "hi" });          // mesh friend, 5 s later
+  await sleep(50);                                        // ... the outbox starts only now (join / first poll)
+  const peer = fakePeer([v2(B)]);
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: true, log: (m) => logs.push(m), ...fast });
+  ob.start();
+  await until(() => peer.calls.some((c) => c.fn === "friend"));
+  await sleep(100); ob.stop();
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["friend"], "the history line is not sent, the friend request is");
+  assert.ok(logs.some((l) => /^QUEUED line 1 friend -> C+$/.test(l)), "each command taken is logged");
+  // Pinning again does nothing once the outbox has state.
+  pinOutboxStart(h.dir, (m) => logs.push(`again: ${m}`));
+  assert.ok(!logs.some((l) => l.startsWith("again:")));
+  h.done();
+});
+
+test("without the pin, a first-run outbox treats what is already there as history (and says so)", async () => {
+  const h = home();
+  h.put({ type: "friend", to: C, hello: "hi" });
+  const logs = [];
+  const peer = fakePeer([]);
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: true, log: (m) => logs.push(m), ...fast });
+  ob.start();
+  await sleep(150); ob.stop();
+  assert.deepEqual(peer.calls, []);
+  assert.match(logs.join("\n"), /first run; the 1 line\(s\) already in outbox.jsonl are history/);
+  h.done();
 });
