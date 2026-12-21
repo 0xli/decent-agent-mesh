@@ -260,6 +260,10 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   gets an inbox line `{ts, from, text: "[audio] name (N bytes) saved to <path>", file}`.
   A name is reduced to its last part, with only letters, digits, `_`, `.` and `-`,
   and an existing file is never replaced.
+- **A picture a Beagle group relays as text** (0.4.6), `Name: {"fileName":…,"data":"<base64>","type":"image"}`,
+  is saved the same way. Its inbox line keeps `from` and `via`, with
+  `text: "Name: [image] name (N bytes) saved to <path>"` and `file`. If the data is not
+  base64 or is over 50 MiB, the text is kept with the data cut to 64 characters.
 - **Canary.** `MESH-CANARY-REQ <id>` is answered with `MESH-CANARY-ACK <id>`, and an
   answer is recorded in `canary.jsonl`. Neither reaches the inbox.
 
