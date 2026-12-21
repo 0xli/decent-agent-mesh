@@ -61,6 +61,8 @@ const say = (m) => console.log(`[${now()}] host: ${m}`);
 const writeJson = (path, o) => { const tmp = `${path}.tmp-${process.pid}`; writeFileSync(tmp, JSON.stringify(o, null, 2)); renameSync(tmp, path); };
 
 mkdirSync(HOST, { recursive: true, mode: 0o700 });
+// Every file the host creates (keys, friend stores, inboxes) is this user's only.
+process.umask(0o077);
 // One host per folder.
 try {
   const other = Number(readFileSync(H("host.pid"), "utf8"));

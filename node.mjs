@@ -16,6 +16,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox, pinOutboxStart } from "./outbox.mjs";
+import { checkKeyFile, mergeMeshFriends, readKeyFile, secureFiles } from "./keyfile.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
 
@@ -172,6 +173,19 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
       ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE, relayBridgeVia: RELAY_BRIDGE_VIA } : {}) } : {}), ts: now() }, null, 2));
 
   async function start() {
+    // The key file first: never let the SDK make a new identity while the old key may
+    // still be here under another name (peer.save.prev, .bak-*), or when peer.save is
+    // damaged (the SDK replaces a key file that is not JSON). Throws with how to restore.
+    const key = checkKeyFile(home);
+    secureFiles(home);
+    if (key.exists) {
+      // Friends made in a `mesh start --via` session (peer.save.mesh.json) that the local
+      // friend store does not have yet. Before Peer.create, which reads the store.
+      try {
+        const n = mergeMeshFriends(home, readKeyFile(P("peer.save")).publicKey);
+        if (n) log(`${n} friend(s) from the last --via session added to the local friend store`);
+      } catch (e) { log(`friends from the last --via session not added (${e.message})`); }
+    }
     // The outbox starts after the join (or the mailbox fallback); fix its first-run
     // start now so commands written in between are sent (peerd.mjs does it even earlier).
     try { pinOutboxStart(home, log); } catch (e) { log(`outbox: could not pin its start (${e.message})`); }

@@ -9,18 +9,26 @@
 // (outbox.jsonl lines go out through the session, by the same outbox code).
 // allow.txt auto-accepts, profile.json edits apply live.
 //
+// The session opens with the keypair from <home>/peer.save plus the state the
+// last session left in <home>/peer.save.mesh.json (or, from a 0.4.3 home, the
+// meshState field in peer.save).
+//
 // `mesh stop` (SIGTERM) ends the session; the server answers with the updated
-// state (friends, profile, SDK state; never the key), which is merged into
-// <home>/peer.save as its meshState; the old file is kept as peer.save.prev.
-// Nothing is written unless the answer is for this identity and peer.save on
-// disk still holds the key that was sent. The session id goes in the
+// state (friends, profile, SDK state; never the key), which is written to
+// <home>/peer.save.mesh.json (temp file, fsync, rename; mode 600). peer.save is
+// not written, except once to take a 0.4.3 meshState field out of it (same
+// atomic way, keypair only). A local `mesh start` later adds that state's
+// friends to its own friend store (keyfile.mjs). Nothing is written unless the
+// answer is for this identity and peer.save on disk still holds the key that was
+// sent. The session id goes in the
 // Authorization header, never in a URL. If this process is killed without that, the server drops
 // the session after 90 s without a poll and the updates since start are lost
 // (peer.save keeps what it had).
 //
 // Needs fetch (Node 18+). No WebSocket, no UDP, no raw TCP.
-import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { checkState, saveMeshState, secureFiles, sessionBlob, KEY_FORMAT, MESH_FILE } from "./keyfile.mjs";
 import { createOutbox, pinOutboxStart } from "./outbox.mjs";
 import { watchProfile, readProfile, toUserInfo } from "./profile.mjs";
 
@@ -33,12 +41,14 @@ const now = () => new Date().toISOString();
 const log = (m) => console.log(`[${now()}] ${m}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BASE = /\/session$/.test(VIA) ? VIA : `${VIA}/session`;
+// Every file this process creates in the home is this user's only (mode 600).
+process.umask(0o077);
+secureFiles(HOME);
 
 // The outbox starts after the session's first poll (up to 40 s); pin its start now,
 // before `mesh start` returns, so a command written meanwhile is not taken for history.
 pinOutboxStart(HOME, log);
 writeFileSync(P("peerd.pid"), String(process.pid));
-const KEY_FORMAT = "decent-peer-tox-keypair-v1";
 let session = null, next = 0, friends = [], last = null, stopping = false, outbox = null, profileWatch = null;
 let myPublicKey = null;   // hex, from the peer.save sent at open
 
@@ -98,26 +108,12 @@ function onEvent(e) {
   } else if (e.type === "joined") log("session identity joined the network");
 }
 
-/** peer.save on disk, parsed; null unless it is a key file of this format. */
-function readKeyFile() {
-  try {
-    const d = JSON.parse(readFileSync(P("peer.save"), "utf8"));
-    return d && d.format === KEY_FORMAT && /^[0-9a-f]{64}$/i.test(d.publicKey ?? "") && /^[0-9a-f]{64}$/i.test(d.secretKey ?? "") ? d : null;
-  } catch { return null; }
-}
-const STATE_KEYS = ["friends", "delivered", "mailbox", "announceKey"];
-/** The server's meshState, if it has the expected shape (version 1, strings and a profile object). */
-function checkState(st) {
-  if (!st || typeof st !== "object" || Array.isArray(st) || st.v !== 1) return false;
-  if (st.profile !== undefined && (typeof st.profile !== "object" || Array.isArray(st.profile))) return false;
-  return STATE_KEYS.every((k) => st[k] === undefined || typeof st[k] === "string");
-}
-
 async function open() {
-  const doc = readKeyFile();
-  if (!doc) throw new Error(`${P("peer.save")} is not a ${KEY_FORMAT} key file`);
-  myPublicKey = doc.publicKey.toLowerCase();
-  const blob = readFileSync(P("peer.save"));
+  const k = sessionBlob(HOME);
+  if (!k) throw new Error(`${P("peer.save")} is not a ${KEY_FORMAT} key file`);
+  myPublicKey = k.publicKey;
+  const blob = k.blob;
+  if (k.source) log(`session state from ${k.source}`);
   let r, j;
   try {
     r = await fetch(BASE, { method: "POST", body: blob, headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(30_000) });
@@ -183,19 +179,12 @@ async function shutdown(code = 0, end = true) {
       try { j = JSON.parse(text); } catch { throw new Error("the answer is not JSON"); }
       if (String(j.publicKey ?? "").toLowerCase() !== myPublicKey) throw new Error("the answer is for another identity");
       if (!checkState(j.meshState)) throw new Error("the answer has no usable state");
-      // Merge into the key file on disk, only if it still holds the key that was sent.
-      const doc = readKeyFile();
-      if (!doc || doc.publicKey.toLowerCase() !== myPublicKey) throw new Error("peer.save on disk is no longer this identity's key file");
-      const out = Buffer.from(JSON.stringify({ ...doc, meshState: j.meshState }, null, 2) + "\n");
-      renameSync(P("peer.save"), P("peer.save.prev"));
-      const tmp = P(`peer.save.tmp-${process.pid}`);
-      writeFileSync(tmp, out, { mode: 0o600 });
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, P("peer.save"));
-      out.fill(0);
-      log("session ended; updated peer.save written (previous one kept as peer.save.prev)");
+      // Into peer.save.mesh.json, only if peer.save still holds the key that was sent.
+      // peer.save is never moved aside: a failure anywhere here leaves it as it was.
+      const { migrated } = saveMeshState(HOME, myPublicKey, j.meshState);
+      log(`session ended; its state written to ${MESH_FILE}${migrated ? " (and the 0.4.3 meshState field taken out of peer.save, which now holds the keypair only)" : ""}`);
     } catch (e) {
-      log(`could not end the session cleanly (${e.message}); peer.save is unchanged, and the server drops the session within 90 s`);
+      log(`could not keep the session's state (${e.message}); peer.save is unchanged (a bridge that did not answer drops the session within 90 s)`);
     }
   }
   writeStatus(false);

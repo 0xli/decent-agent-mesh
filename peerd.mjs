@@ -35,9 +35,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createNode, homeHolder } from "./node.mjs";
 import { pinOutboxStart } from "./outbox.mjs";
+import { checkKeyFile } from "./keyfile.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
-mkdirSync(HOME, { recursive: true });
+mkdirSync(HOME, { recursive: true, mode: 0o700 });
+// Every file the daemon creates (the key, the friend store, the inbox) is this user's only.
+process.umask(0o077);
 const P = (f) => join(HOME, f);
 const NAME = process.env.AGENT_NAME || "agent";
 const now = () => new Date().toISOString();
@@ -52,6 +55,10 @@ const PIDF = P("peerd.pid");
   const holder = homeHolder(HOME);
   if (holder) { console.error(`${holder}; not starting a second one`); process.exit(3); }
 }
+// No new identity in place of one whose key file is missing or damaged (keyfile.mjs);
+// checked before the pid file, so `mesh start` sees the exit and prints why.
+try { checkKeyFile(HOME); }
+catch (e) { log(`not started: ${e.message}`); process.exit(1); }
 // The outbox starts later (after the join or the mailbox fallback); a command written
 // after `mesh start` returns must not be taken for history then.
 pinOutboxStart(HOME, log);
@@ -87,4 +94,5 @@ const shutdown = async () => {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
-await node.start();
+try { await node.start(); }
+catch (e) { log(`not started: ${e.message}`); process.exit(1); }

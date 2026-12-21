@@ -10,7 +10,7 @@
 // session client runs with UDP failing and every TCP connection except loopback
 // refused, so all it has is HTTP to the bridge. "home" is a normal agent.
 // Expected: gemini befriends home, a message each way arrives, `mesh stop` writes
-// back a peer.save whose meshState has home as a friend, nothing of gemini's key
+// peer.save.mesh.json with home as a friend (peer.save byte for byte), nothing of gemini's key
 // is left on the bridge side, and a second session from the returned file still
 // has the friend and can send. Then gemini's client is paused while home sends
 // and killed: the bridge holds the session for the unread message, and the next
@@ -100,13 +100,16 @@ async function main() {
   }
   say(`gemini mesh status: ${mesh(gem, "status", "0").split("\n").slice(0, 3).join(" | ")}`);
 
+  const keyBefore = read(gem.f("peer.save"));
   say(mesh(gem, "stop"));
-  const back = JSON.parse(read(gem.f("peer.save")));
-  if (back.secretKey !== SECRET) throw new Error("returned peer.save has a different key");
+  if (read(gem.f("peer.save")) !== keyBefore) throw new Error("mesh stop rewrote peer.save");
+  if (existsSync(gem.f("peer.save.prev"))) throw new Error("mesh stop moved peer.save aside");
+  const back = JSON.parse(read(gem.f("peer.save.mesh.json")));
+  if (read(gem.f("peer.save.mesh.json")).includes(SECRET)) throw new Error("the state file holds the secret key");
   const fr = JSON.parse(back.meshState?.friends ?? "[]");
   const list = Array.isArray(fr) ? fr : Object.values(fr.friends ?? fr);
-  if (!JSON.stringify(list).includes(home.userid)) throw new Error("returned peer.save does not list home as a friend");
-  say(`gemini: peer.save written back (${Object.keys(back.meshState).join(", ")}); home is in its friends; peer.save.prev kept: ${existsSync(gem.f("peer.save.prev"))}`);
+  if (!JSON.stringify(list).includes(home.userid)) throw new Error("peer.save.mesh.json does not list home as a friend");
+  say(`gemini: state kept in peer.save.mesh.json (${Object.keys(back.meshState).join(", ")}); home is in its friends; peer.save unchanged`);
   await sleep(500);
   const left = readdirSync(SCRATCH).flatMap((d) => readdirSync(join(SCRATCH, d)).filter((n) => n !== "owner.pid"));
   const withKey = files(BR).concat(files(SCRATCH)).filter((p) => read(p).includes(SECRET));

@@ -384,14 +384,18 @@ async function clientStop(answer, { swapKeyBeforeStop = false } = {}) {
   return { k, h, seen, out, SID, swapped };
 }
 
-test("mesh stop writes the server's state only into this identity's own peer.save", async () => {
+test("mesh stop keeps the server's state only for this identity, and never rewrites peer.save", async () => {
   const state = { v: 1, savedAt: "x", profile: { name: "n" }, friends: "{}" };
-  // Good answer: merged, the previous file kept, the key kept, the id only in the header.
+  // Good answer: the state in peer.save.mesh.json, peer.save byte for byte, nothing moved aside,
+  // the id only in the header.
   const good = await clientStop((k) => ({ ok: true, publicKey: k.publicKey, meshState: state }));
-  const now = JSON.parse(readFileSync(join(good.h, "peer.save"), "utf8"));
-  assert.equal(now.secretKey, good.k.secretKey);
-  assert.deepEqual(now.meshState, state);
-  assert.equal(readFileSync(join(good.h, "peer.save.prev"), "utf8"), good.k.blob);
+  assert.equal(readFileSync(join(good.h, "peer.save"), "utf8"), good.k.blob);
+  const kept = JSON.parse(readFileSync(join(good.h, "peer.save.mesh.json"), "utf8"));
+  assert.equal(kept.publicKey, good.k.publicKey);
+  assert.deepEqual(kept.meshState, state);
+  assert.ok(!JSON.stringify(kept).includes(good.k.secretKey));
+  assert.equal(statSync(join(good.h, "peer.save.mesh.json")).mode & 0o777, 0o600);
+  assert.ok(!existsSync(join(good.h, "peer.save.prev")));
   assert.ok(good.seen.every((x) => !x.url.includes(good.SID)), "no session id in a URL");
   assert.ok(good.seen.filter((x) => x.method !== "POST").every((x) => x.auth === `Session ${good.SID}`));
 
@@ -400,16 +404,19 @@ test("mesh stop writes the server's state only into this identity's own peer.sav
   const wrong = await clientStop(() => ({ ok: true, publicKey: other.publicKey, meshState: state }));
   assert.equal(readFileSync(join(wrong.h, "peer.save"), "utf8"), wrong.k.blob);
   assert.ok(!existsSync(join(wrong.h, "peer.save.prev")));
+  assert.ok(!existsSync(join(wrong.h, "peer.save.mesh.json")));
   assert.match(wrong.out, /another identity/);
 
   // A malformed state: nothing written.
   const junk = await clientStop((k) => ({ ok: true, publicKey: k.publicKey, meshState: { v: 2, friends: 5 } }));
   assert.equal(readFileSync(join(junk.h, "peer.save"), "utf8"), junk.k.blob);
   assert.ok(!existsSync(join(junk.h, "peer.save.prev")));
+  assert.ok(!existsSync(join(junk.h, "peer.save.mesh.json")));
 
-  // peer.save replaced by another key while the session ran: neither it nor .prev is touched.
+  // peer.save replaced by another key while the session ran: nothing is written.
   const sw = await clientStop((k) => ({ ok: true, publicKey: k.publicKey, meshState: state }), { swapKeyBeforeStop: true });
   assert.equal(readFileSync(join(sw.h, "peer.save"), "utf8"), sw.swapped.blob);
   assert.ok(!existsSync(join(sw.h, "peer.save.prev")));
+  assert.ok(!existsSync(join(sw.h, "peer.save.mesh.json")));
   assert.match(sw.out, /no longer this identity/);
 });

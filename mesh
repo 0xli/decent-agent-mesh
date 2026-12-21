@@ -5,7 +5,8 @@
 //
 //   mesh start [--web] [--port N] run the daemon in the background (log: <home>/peerd.log)
 //   mesh start --via <url>        no local node: run this identity in an HTTPS session on that bridge
-//                                 (for hosts with plain HTTPS only); mesh stop writes peer.save back
+//                                 (for hosts with plain HTTPS only); mesh stop keeps its state in
+//                                 peer.save.mesh.json (peer.save is not rewritten)
 //   mesh stop | restart           stop / restart that daemon
 //   mesh status                   is it running, joined, who am I, what friends see
 //   mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none]
@@ -221,7 +222,7 @@ async function start(args) {
     let s = null;
     for (let i = 0; i < 300 && alive(p.pid) && !(s?.pid === p.pid && (s.online || s.error)); i++) { await sleep(100); s = status(); }
     if (!alive(p.pid) || s?.error) throw new Error(`session not opened: ${s?.error ?? "the session client exited"}; last log lines:\n` + rd("peerd.log").trimEnd().split("\n").slice(-5).join("\n"));
-    console.log(`identity ${s?.userid ?? "?"} runs in an HTTPS session at ${via}.\nmesh friend / send / inbox / status work as usual. End it with mesh stop: that writes the updated peer.save back.\nIf this machine stops polling for 90 s the session is dropped and changes since start are lost.`);
+    console.log(`identity ${s?.userid ?? "?"} runs in an HTTPS session at ${via}.\nmesh friend / send / inbox / status work as usual. End it with mesh stop: that keeps the session's state (friends, profile) in peer.save.mesh.json.\nKeep peer.save and peer.save.mesh.json together (copy both back to your Drive).\nIf this machine stops polling for 90 s the session is dropped and changes since start are lost.`);
     return;
   }
   console.log("joining the network takes 10-60 s; check with: mesh status");
@@ -459,7 +460,7 @@ async function importKey(args) {
     copyFileSync(save, `${save}.bak-${stamp}`, fsConstants.COPYFILE_EXCL);
     chmodSync(`${save}.bak-${stamp}`, 0o600);
     console.log(`old key kept as ${save}.bak-${stamp}`);
-    for (const name of ["peer.save.friends.json", "announce-data-key.json", "friends.json", "status.json"]) {
+    for (const name of ["peer.save.friends.json", "announce-data-key.json", "peer.save.mesh.json", "friends.json", "status.json"]) {
       if (existsSync(P(name))) { renameSync(P(name), `${P(name)}.bak-${stamp}`); console.log(`moved ${name} -> ${name}.bak-${stamp}`); }
     }
   }
