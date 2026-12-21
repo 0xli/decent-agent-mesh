@@ -7,7 +7,9 @@
 //     and neither inbox has canary traffic,
 //   - inline-file and file (transfer) from alpha arrive in beta's downloads/ with the inbox line,
 //   - diag writes alpha's diag.json,
-//   - a file command to a path that does not exist goes to deadletter.jsonl.
+//   - a file command to a path that does not exist goes to deadletter.jsonl,
+//   - a picture sent as text the way a Beagle group relays it ("Name: {"fileName":…,"data":…}")
+//     lands in beta's downloads/, and beta's inbox has the short line, not the base64.
 // (notify is not run live: it would call the real push gateway.)
 // Never touches ~/.decent-peer*; stops the host it starts.
 import { execFileSync } from "node:child_process";
@@ -76,6 +78,13 @@ async function main() {
   check("file transfer saved", read(tr.file) === `transfer ${RUN}`.repeat(200));
   await until("alpha's dead letter for the missing file", () => jsonl(alpha.f("deadletter.jsonl")).find((d) => /file not found/.test(d.error)), 30_000);
   check("missing file -> deadletter.jsonl", true);
+
+  // a picture relayed as text, the way a Beagle group does (small enough for one part)
+  const pic = Buffer.alloc(300, RUN.length); pic.write(RUN);
+  put(alpha, { type: "send", to: beta.userid, text: `Alpha ${RUN}: ${JSON.stringify({ fileName: "Screenshot_x.jpg", fileExtension: ".jpg", data: pic.toString("base64"), type: "image" })}` });
+  const gp = await until("the relayed picture in beta's inbox", () => jsonl(beta.f("inbox.jsonl")).find((m) => m.text.startsWith(`Alpha ${RUN}: `)), 120_000);
+  check(`picture in a text saved (${gp.text.replace(ROOT, "<scratch>")})`,
+    gp.file && readFileSync(gp.file).equals(pic) && /^Alpha \S+: \[image\] Screenshot_x\.jpg \(300 bytes\) saved to /.test(gp.text) && !gp.text.includes(pic.toString("base64").slice(0, 40)));
 
   // diag
   put(alpha, { type: "diag", to: beta.userid });

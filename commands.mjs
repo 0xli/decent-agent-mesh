@@ -5,7 +5,8 @@
 //                    {"type":"inline-file","to":"<userid>","path":"/abs/file","name":"optional","fileType":"audio|image|text|unknown"}
 //                    {"type":"diag","to":"<userid>"} or {"type":"diag","ids":["<userid>",…]}  -> diag.json
 //                    {"type":"notify","to":"<userid>","text":"…"}  one APNs/FCM banner via the push gateway
-//   received files   inline (iOS/Android) and transfers (JS peers) -> <home>/downloads/ + an inbox line
+//   received files   inline (iOS/Android) and transfers (JS peers) -> <home>/downloads/ + an inbox line;
+//                    also a picture a Beagle group relays as text ("Name: {"fileName":…,"data":"<base64>"}")
 //   canary           MESH-CANARY-REQ <id> is answered at once; MESH-CANARY-ACK <id> goes to
 //                    canary.jsonl. Neither ever reaches inbox.jsonl.
 //
@@ -60,15 +61,60 @@ export function saveIncomingFile({ peer, home, from, name, data, type, via, log 
   if (!from || !data) return null;
   if (!isFriend(peer, from)) { log(`FILE from non-friend ${from} ignored (${safeFileName(name)})`); return null; }
   if (data.length > FILE_MAX) { log(`FILE from ${from} too large (${data.length} bytes) — not kept`); return null; }
+  const { path, text, safe, kind } = keepFile({ home, name, data, type });
+  appendFileSync(join(home, "inbox.jsonl"), JSON.stringify({ ts: now(), from, text, file: path }) + "\n");
+  log(`RECV-FILE ${from}: ${safe} ${kind} ${data.length} bytes (${via}) -> ${path}`);
+  return path;
+}
+
+// Write data to <home>/downloads/<time>-<safe name>; returns the path and the inbox text
+// "[kind] name (N bytes) saved to <path>".
+function keepFile({ home, name, data, type }) {
   const dir = join(home, "downloads");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const safe = safeFileName(name);
   const path = writeNew(dir, `${now().replace(/[:.]/g, "-")}-${safe}`, data);
   if (dirname(path) !== dir) throw new Error(`refused to write outside ${dir}`); // cannot happen; belt and braces
   const kind = fileKind(name, type);
-  appendFileSync(join(home, "inbox.jsonl"), JSON.stringify({ ts: now(), from, text: `[${kind}] ${safe} (${data.length} bytes) saved to ${path}`, file: path }) + "\n");
-  log(`RECV-FILE ${from}: ${safe} ${kind} ${data.length} bytes (${via}) -> ${path}`);
-  return path;
+  return { path, safe, kind, text: `[${kind}] ${safe} (${data.length} bytes) saved to ${path}` };
+}
+
+// A Beagle group relays a member's picture as a text message:
+//   <Name>: {"fileName":"x.jpg","fileExtension":".jpg","data":"<base64>","type":"image"}
+const INLINE_JSON = /^(?:([^\n{}]{1,200}): )?(\{[\s\S]*\})\s*$/;
+const B64 = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const DATA_KEEP = 64; // characters of data kept in the text when the file is not saved
+
+/**
+ * A text body that is an inline file (after an optional "Name: " prefix): save the file the way
+ * a direct file is saved and return { text: "Name: [image] x.jpg (N bytes) saved to <path>", file }.
+ * When it cannot be saved (bad base64, over FILE_MAX, write error) return { text } with the
+ * data cut to its first characters, so the inbox never holds the base64. null = an ordinary text.
+ */
+export function inlineFileText({ home, from, text, log = () => {} }) {
+  if (typeof text !== "string" || !text.includes('"fileName"') || !text.includes('"data"')) return null;
+  const m = INLINE_JSON.exec(text);
+  if (!m) return null;
+  let obj;
+  try { obj = JSON.parse(m[2]); } catch { return null; }
+  if (!obj || typeof obj.fileName !== "string" || typeof obj.data !== "string" || typeof obj.type !== "string") return null;
+  const prefix = m[1] !== undefined ? `${m[1]}: ` : "";
+  const cut = (why) => {
+    log(`RECV-FILE ${from}: inline file ${safeFileName(obj.fileName)} in a text not kept: ${why}`);
+    const data = `${obj.data.slice(0, DATA_KEEP)}… [${obj.data.length} characters cut: ${why}]`;
+    return { text: prefix + JSON.stringify({ ...obj, data }) };
+  };
+  const b64 = obj.data.replace(/^data:[^,]*;base64,/, "").replace(/\s+/g, "");
+  if (!b64 || !B64.test(b64) || b64.length % 4 === 1) return cut("not base64");
+  if (Math.floor(b64.length * 3 / 4) > FILE_MAX + 3) return cut(`over ${FILE_MAX} bytes`);
+  const data = Buffer.from(b64, "base64");
+  if (!data.length) return cut("not base64");
+  if (data.length > FILE_MAX) return cut(`over ${FILE_MAX} bytes`);
+  let kept;
+  try { kept = keepFile({ home, name: obj.fileName, data, type: obj.type }); }
+  catch (e) { return cut(`not saved: ${e?.message ?? e}`); }
+  log(`RECV-FILE ${from}: ${kept.safe} ${kept.kind} ${data.length} bytes (inline in a text) -> ${kept.path}`);
+  return { text: prefix + kept.text, file: kept.path };
 }
 
 /** Inline files (Beagle phone apps) and file transfers (JS peers) from friends. Register before peer.start(). */

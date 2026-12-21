@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOutbox as create } from "../outbox.mjs";
-import { attachFileReceive, handleCanary, safeFileName, saveIncomingFile } from "../commands.mjs";
+import { attachFileReceive, FILE_MAX, handleCanary, inlineFileText, safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const live = [];
 const createOutbox = (o) => { const ob = create(o); live.push(ob); return ob; };
@@ -226,6 +226,62 @@ test("received files: a non-friend's file or a file over 50 MiB is not kept", ()
   assert.equal(h.inbox().length, 0);
   assert.equal(peer.calls.filter((c) => c.fn === "acceptFile").length, 0);
   assert.equal(existsSync(join(h.dir, "downloads")), false);
+});
+
+// ---- a picture a Beagle group relays as text ----------------------------------------------
+
+const G = "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG"; // a Beagle group
+const groupPic = (name, data, extra = {}) =>
+  `${name}: ${JSON.stringify({ fileName: "Screenshot_20261221-101500.jpg", fileExtension: ".jpg", data, type: "image", ...extra })}`;
+
+test("group picture in a text: saved to downloads/, the inbox text names the file", () => {
+  const h = home(); const logs = [];
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(3000, 7)]);
+  const r = inlineFileText({ home: h.dir, from: G, text: groupPic("Wei Li", jpg.toString("base64")), log: (m) => logs.push(m) });
+  assert.match(r.text, /^Wei Li: \[image\] Screenshot_20261221-101500\.jpg \(3004 bytes\) saved to .*\/downloads\/.*-Screenshot_20261221-101500\.jpg$/);
+  assert.equal(join(r.file, ".."), join(h.dir, "downloads"));
+  assert.ok(r.text.endsWith(r.file));
+  assert.deepEqual(readFileSync(r.file), jpg);
+  assert.equal(statSync(r.file).mode & 0o777, 0o600);
+  assert.ok(logs.some((l) => l.startsWith(`RECV-FILE ${G}: Screenshot_20261221-101500.jpg image 3004 bytes`)));
+  // no "Name: " prefix (a friend's client sending the same shape directly), and a hostile name
+  const r2 = inlineFileText({ home: h.dir, from: G, text: JSON.stringify({ fileName: "../../.ssh/authorized_keys", data: "aGk=", type: "text" }) });
+  assert.match(r2.text, /^\[text\] authorized_keys \(2 bytes\) saved to /);
+  assert.equal(join(r2.file, ".."), join(h.dir, "downloads"));
+  // ordinary texts, and JSON that is not an inline file, are left alone
+  for (const t of ["hello", 'Wei: {"fileName":"a.jpg"}', 'Wei: {"fileName":"a.jpg","data":"aGk="}', 'Wei: {"fileName":"a.jpg","data":"aGk=","type":"image"', '{"text":"see \\"data\\" and \\"fileName\\""}'])
+    assert.equal(inlineFileText({ home: h.dir, from: G, text: t }), null, t);
+  assert.equal(readdirSync(join(h.dir, "downloads")).length, 2);
+});
+
+test("group picture in a text: bad base64 or over 50 MiB keeps the text, data cut, nothing saved", () => {
+  const h = home(); const logs = [];
+  const bad = inlineFileText({ home: h.dir, from: G, text: groupPic("Ann", "not base64 at all!!" + "x".repeat(5000)), log: (m) => logs.push(m) });
+  assert.equal(bad.file, undefined);
+  assert.ok(bad.text.startsWith("Ann: {"), bad.text.slice(0, 40));
+  assert.ok(bad.text.length < 400, `text kept short (${bad.text.length})`);
+  const o = JSON.parse(bad.text.slice("Ann: ".length));
+  assert.equal(o.fileName, "Screenshot_20261221-101500.jpg");
+  assert.equal(o.type, "image");
+  assert.match(o.data, /^not base64 at all!!x+… \[5019 characters cut: not base64\]$/);
+  // over the size cap (checked before decoding): kept short too
+  const big = "A".repeat(Math.ceil((FILE_MAX + 10) / 3) * 4);
+  const tooBig = inlineFileText({ home: h.dir, from: G, text: groupPic("Ann", big), log: (m) => logs.push(m) });
+  assert.equal(tooBig.file, undefined);
+  assert.ok(tooBig.text.length < 400);
+  assert.match(JSON.parse(tooBig.text.slice(5)).data, /characters cut: over 52428800 bytes\]$/);
+  assert.equal(existsSync(join(h.dir, "downloads")), false);
+  assert.equal(logs.filter((l) => l.includes("not kept")).length, 2);
+});
+
+test("node.mjs writes the group picture's short text (and file) to the inbox, not the base64", () => {
+  const src = readFileSync(new URL("../node.mjs", import.meta.url), "utf8");
+  const onText = src.indexOf("peer.onText(");
+  const inbox = src.indexOf('appendFileSync(P("inbox.jsonl")', onText);
+  assert.ok(src.indexOf("inlineFileText(", onText) > onText && src.indexOf("inlineFileText(", onText) < inbox);
+  const line = src.slice(inbox, src.indexOf("\n", inbox));
+  assert.ok(!line.includes("text: msg.text"), line);
+  assert.ok(line.includes("file: f.file"), line);
 });
 
 // ---- canary -----------------------------------------------------------------------------

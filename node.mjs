@@ -16,7 +16,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox, pinOutboxStart } from "./outbox.mjs";
-import { attachFileReceive, handleCanary } from "./commands.mjs";
+import { attachFileReceive, handleCanary, inlineFileText } from "./commands.mjs";
 import { checkKeyFile, mergeMeshFriends, readKeyFile, secureFiles } from "./keyfile.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
@@ -357,8 +357,12 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
         if (_seen.has(key)) { log(`DEDUP drop ${msg.pubkey}: ${msg.text.slice(0, 48)}`); return; }
         _seen.set(key, t); _persistSeen();
         const via = msg.via ?? "online";
-        appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text: msg.text, via }) + "\n");
-        log(`RECV ${msg.pubkey} (${via}): ${msg.text}`);
+        // A picture a Beagle group relays as text ("Name: {"fileName":…,"data":"<base64>"}") goes to
+        // downloads/ like a direct file; the inbox gets "Name: [image] x.jpg (N bytes) saved to <path>".
+        const f = inlineFileText({ home, from: msg.pubkey, text: msg.text, log });
+        const text = f ? f.text : msg.text;
+        appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text, via, ...(f?.file ? { file: f.file } : {}) }) + "\n");
+        log(`RECV ${msg.pubkey} (${via}): ${text}`);
       } catch (e) { log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}`); }
     });
     // Files from friends -> downloads/ + an inbox line (commands.mjs).
