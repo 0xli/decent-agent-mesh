@@ -1,0 +1,168 @@
+// commands.mjs — the daemon features that lived only in the hand-kept skill copy of
+// peerd (~/.claude/skills/agent-mesh/peerd.mjs, 0.1.0), ported so that copy can retire:
+//
+//   outbox commands  {"type":"file","to":"<userid>","path":"/abs/file","name":"optional"}
+//                    {"type":"inline-file","to":"<userid>","path":"/abs/file","name":"optional","fileType":"audio|image|text|unknown"}
+//                    {"type":"diag","to":"<userid>"} or {"type":"diag","ids":["<userid>",…]}  -> diag.json
+//                    {"type":"notify","to":"<userid>","text":"…"}  one APNs/FCM banner via the push gateway
+//   received files   inline (iOS/Android) and transfers (JS peers) -> <home>/downloads/ + an inbox line
+//   canary           MESH-CANARY-REQ <id> is answered at once; MESH-CANARY-ACK <id> goes to
+//                    canary.jsonl. Neither ever reaches inbox.jsonl.
+//
+// All of it uses @decentnetwork/peer calls that exist already: no new packet, no wire change,
+// no friend-rule change.
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
+
+export const FILE_MAX = 50 * 1024 * 1024;
+export const CANARY_REQ = "MESH-CANARY-REQ ";
+export const CANARY_ACK = "MESH-CANARY-ACK ";
+
+const now = () => new Date().toISOString();
+const permanent = (message) => Object.assign(new Error(message), { permanent: true });
+
+/** A friend whose request is not still pending (same rule as the hand copy). */
+export const isFriend = (peer, id) =>
+  peer.friends().some((f) => (f.pubkey === id || f.userid === id) && f.status !== "requested");
+
+/** The last path part only, letters/digits/_ . - kept, no leading dots, at most 80 characters. */
+export const safeFileName = (n) =>
+  (String(n ?? "").split(/[\\/]/).pop().replace(/[^\w.\-]+/g, "_").replace(/^\.+/, "") || "file").slice(-80);
+
+export const fileKind = (name, type) => {
+  const t = String(type ?? "").toLowerCase(), e = extname(String(name ?? "")).toLowerCase();
+  if (t.startsWith("image") || /^\.(png|jpe?g|gif|webp|heic|heif)$/.test(e)) return "image";
+  if (t.startsWith("audio") || t === "voice" || /^\.(m4a|aac|mp3|wav|amr|opus|ogg|caf)$/.test(e)) return "audio";
+  return t || "file";
+};
+
+// Create the file; never replace one that is there (a second file in the same millisecond
+// with the same name gets -1, -2, … before its extension).
+function writeNew(dir, name, data) {
+  const ext = extname(name), stem = name.slice(0, name.length - ext.length);
+  for (let i = 0; i < 1000; i++) {
+    const path = join(dir, i ? `${stem}-${i}${ext}` : name);
+    let fd;
+    try { fd = openSync(path, "wx", 0o600); }
+    catch (e) { if (e.code === "EEXIST") continue; throw e; }
+    try { writeSync(fd, data); } finally { closeSync(fd); }
+    return path;
+  }
+  throw new Error(`no free file name for ${name} in ${dir}`);
+}
+
+/**
+ * Keep a file a friend sent: <home>/downloads/<time>-<safe name>, plus the inbox line the
+ * hand copy wrote: {ts, from, text: "[kind] name (N bytes) saved to <path>", file: <path>}.
+ * Returns the path, or null when it was not kept.
+ */
+export function saveIncomingFile({ peer, home, from, name, data, type, via, log = () => {} }) {
+  if (!from || !data) return null;
+  if (!isFriend(peer, from)) { log(`FILE from non-friend ${from} ignored (${safeFileName(name)})`); return null; }
+  if (data.length > FILE_MAX) { log(`FILE from ${from} too large (${data.length} bytes) — not kept`); return null; }
+  const dir = join(home, "downloads");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const safe = safeFileName(name);
+  const path = writeNew(dir, `${now().replace(/[:.]/g, "-")}-${safe}`, data);
+  if (dirname(path) !== dir) throw new Error(`refused to write outside ${dir}`); // cannot happen; belt and braces
+  const kind = fileKind(name, type);
+  appendFileSync(join(home, "inbox.jsonl"), JSON.stringify({ ts: now(), from, text: `[${kind}] ${safe} (${data.length} bytes) saved to ${path}`, file: path }) + "\n");
+  log(`RECV-FILE ${from}: ${safe} ${kind} ${data.length} bytes (${via}) -> ${path}`);
+  return path;
+}
+
+/** Inline files (Beagle phone apps) and file transfers (JS peers) from friends. Register before peer.start(). */
+export function attachFileReceive({ peer, home, log = () => {} }) {
+  const save = (from, name, data, type, via) => {
+    try { saveIncomingFile({ peer, home, from, name, data, type, via, log }); }
+    catch (e) { log(`FILE save failed: ${e?.message ?? e}`); }
+  };
+  peer.onInlineFile?.((evt) => save(evt.pubkey, evt.name, evt.data, evt.fileType, `inline ${evt.via}`));
+  peer.onFile?.((offer) => {
+    if (!isFriend(peer, offer.friendId) || offer.size > FILE_MAX) { log(`FILE offer refused ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`); return; }
+    try { peer.acceptFile(offer.friendId, offer.fileNumber); log(`FILE offer accepted ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`); }
+    catch (e) { log(`FILE accept failed: ${e?.message ?? e}`); }
+  });
+  peer.onFileComplete?.((p) => { if (!p.sending && p.data) save(p.friendId, p.name, p.data, null, "transfer"); });
+}
+
+/**
+ * The end-to-end canary (canary.sh): answer a request at transport level, record an answer
+ * in canary.jsonl. Returns true when the text was canary traffic (it must then not reach the inbox).
+ */
+export function handleCanary({ peer, home, msg, log = () => {} }) {
+  const text = String(msg?.text ?? "");
+  if (text.startsWith(CANARY_REQ)) {
+    Promise.resolve().then(() => peer.sendText(msg.pubkey, CANARY_ACK + text.slice(CANARY_REQ.length))).catch(() => {});
+    return true;
+  }
+  if (text.startsWith(CANARY_ACK)) {
+    try { appendFileSync(join(home, "canary.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, ack: text.slice(CANARY_ACK.length) }) + "\n"); }
+    catch (e) { log(`canary ack not recorded: ${e?.message ?? e}`); }
+    return true;
+  }
+  return false;
+}
+
+/** file / inline-file: send the file at cmd.path to one friend. Returns the delivery. */
+export async function sendFileCommand({ peer, cmd, to, log = () => {} }) {
+  if (!cmd.path) throw permanent("file command has no path");
+  let st;
+  try { st = statSync(cmd.path); } catch { throw permanent(`file not found: ${cmd.path}`); }
+  if (!st.isFile()) throw permanent(`not a file: ${cmd.path}`);
+  if (st.size > FILE_MAX) throw permanent(`file too large (${st.size} bytes, max ${FILE_MAX})`);
+  if (!isFriend(peer, to)) throw permanent(`Not a friend: ${to}`);
+  const data = new Uint8Array(readFileSync(cmd.path));
+  const name = cmd.name || basename(cmd.path);
+  const inline = cmd.type === "inline-file" || (typeof peer.isNativeFriend === "function" && peer.isNativeFriend(to));
+  // A `mesh start --via` session reaches its peer over HTTPS and has no file calls.
+  if (typeof (inline ? peer.sendInlineFile : peer.sendFile) !== "function") throw permanent(`${cmd.type}: files cannot be sent on this connection (mesh start --via)`);
+  if (inline) {
+    const fileType = cmd.fileType || (/\.(wav|mp3|m4a|aac|ogg|flac)$/i.test(name) ? "audio" : /\.(png|jpe?g|gif|webp)$/i.test(name) ? "image" : "unknown");
+    let r;
+    try { r = await peer.sendInlineFile(to, { name, data, fileType }); }
+    catch (e) { if (/too large/i.test(String(e?.message))) throw permanent(e.message); throw e; }
+    const delivery = r?.delivery ?? "sent";
+    log(`INLINE-FILE-SENT ${to}: ${name} ${data.length} [${delivery}]`);
+    return `inline-${delivery}`;
+  }
+  const fileId = peer.sendFile(to, data, { name });
+  if (!fileId) throw new Error(`sendFile returned no transfer for ${to} (no free slot, or offline)`);
+  log(`FILE-SENT ${to}: ${name} ${data.length} id=${fileId}`);
+  return "file-offered";
+}
+
+/** diag: a read-only snapshot of the DHT, Express and the named friends -> <home>/diag.json. */
+export function diagCommand({ peer, home, cmd, log = () => {} }) {
+  if (typeof peer.sessionStatus !== "function") throw permanent("diag: not available on this connection (mesh start --via)");
+  const ids = Array.isArray(cmd.ids) ? cmd.ids.map(String) : [String(cmd.to ?? "")];
+  const fr = Object.fromEntries(peer.friends().filter((f) => ids.includes(f.pubkey) || ids.includes(f.userid)).map((f) => [f.pubkey, f]));
+  const session = (id) => { try { return peer.sessionStatus(id); } catch (e) { return { error: e?.message ?? String(e) }; } };
+  const out = { ts: now(), dht: peer.dhtHealth?.() ?? null, express: peer.expressHealth?.() ?? null,
+    friends: Object.fromEntries(ids.map((id) => [id, { friend: fr[id] ?? null, session: session(id) }])) };
+  writeFileSync(join(home, "diag.json"), JSON.stringify(out, null, 2));
+  log(`DIAG ${ids.join(",")}`);
+  return "written";
+}
+
+/**
+ * notify: one APNs/FCM banner through the Express push gateway. ONE attempt: an answered
+ * push is never resent, and a failed one is reported (deadletter.jsonl), never retried.
+ */
+export async function notifyCommand({ peer, cmd, log = () => {} }) {
+  const gw = peer.expressPushGateway?.();
+  if (!gw) throw permanent("notify: no push gateway (no Express node, or push turned off)");
+  let r;
+  try {
+    r = await gw.send("notification", [
+      ["env", "prod"], ["account", String(cmd.to)], ["payload", String(cmd.text ?? "")], ["appName", "Beagle"], ["sender", peer.userid()]]);
+  } catch (e) {
+    log(`NOTIFY failed ${cmd.to}: ${e?.message ?? e}`);
+    throw permanent(`notify not sent (one attempt only): ${e?.message ?? e}`);
+  }
+  const d = r?.body?.data;
+  log(`NOTIFY ${cmd.to}: answered=${r?.answered} status=${r?.status} code=${r?.code} delivered=${d?.delivered} failed=${d?.failed}`);
+  if (!r?.answered) throw permanent(`notify not answered (one attempt only): ${r?.reason ?? "no answer"}`);
+  return r.ok ? "notified" : r.muted ? "notify-muted" : `notify-code-${r.code ?? r.status}`;
+}
+

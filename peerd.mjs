@@ -9,6 +9,12 @@
 //                        {"type":"send","to":"<userid>","text":"..."}
 //                        {"type":"friend","to":"<address>","hello":"..."}
 //                        {"type":"accept","to":"<userid>"}
+//                        {"type":"file","to":"<userid>","path":"/abs/file","name":"optional"}
+//                        {"type":"inline-file","to":"<userid>","path":"/abs/file","name":"optional","fileType":"audio|image|text|unknown"}
+//                        {"type":"diag","to":"<userid>"} or {"type":"diag","ids":[...]}  -> diag.json
+//                        {"type":"notify","to":"<userid>","text":"..."}  one push banner, never retried
+//   downloads/      <- files friends send; each also gets an inbox line {ts,from,text,file}
+//   canary.jsonl    <- MESH-CANARY-ACK answers (canary.sh); canary traffic never reaches the inbox
 //   sent.jsonl      <- one receipt per finished outbox line {ts,line,type,to,delivery,attempts}
 //   deadletter.jsonl <- outbox lines that can never be sent (bad id, not a friend, gave up)
 //   requests.jsonl  <- daemon appends incoming friend requests {ts,from,hello}

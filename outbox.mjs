@@ -24,6 +24,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { diagCommand, notifyCommand, sendFileCommand } from "./commands.mjs";
 
 export const OUTBOX_DEFAULTS = {
   tickMs: 1500,
@@ -177,7 +178,10 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   }
   save();
 
-  const keyOf = (cmd) => { try { return toUserid(String(cmd.to ?? "")); } catch { return String(cmd.to ?? ""); } };
+  const userOf = (cmd) => { try { return toUserid(String(cmd.to ?? "")); } catch { return String(cmd.to ?? ""); } };
+  // A push banner and a diag snapshot never wait behind texts to the same friend (a backing-off
+  // send to an offline friend would hold them), so they get their own lane.
+  const keyOf = (cmd) => cmd.type === "notify" ? `notify:${userOf(cmd)}` : cmd.type === "diag" ? "diag" : userOf(cmd);
   const label = (job) => `line ${job.line} ${job.cmd.type} -> ${job.cmd.to}`;
 
   function deadLetter(entry, error) {
@@ -223,6 +227,13 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       case "accept":
         await peer.acceptFriendRequest(job.key);
         return "accepted";
+      case "file":
+      case "inline-file":
+        return sendFileCommand({ peer, cmd, to: job.key, log });
+      case "diag":
+        return diagCommand({ peer, home, cmd, log });
+      case "notify":
+        return notifyCommand({ peer, cmd, log });
       default:
         throw permanent(`unknown command type "${cmd.type}"`);
     }

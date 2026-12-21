@@ -242,6 +242,26 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   restarts, so the receiving SDK shows a re-sent copy once.
 - Treat `outbox.jsonl` as append-only while the daemon runs. Run one daemon per
   identity.
+- **Other outbox commands** (0.4.5; the same lines the old skill copy of peerd took):
+  - `{"type":"file","to":"<userid>","path":"/abs/file","name":"optional"}` sends a
+    file. A Beagle phone app gets it inline, because that is the only file path it
+    can receive; a JS peer gets a file transfer. `inline-file` (with an optional
+    `"fileType"`) always sends it inline, up to about 5 MB. A missing file, a folder
+    or a non-friend goes to `deadletter.jsonl`. The receipt says `inline-acked`,
+    `inline-offline`, `inline-accepted` or `file-offered`.
+  - `{"type":"diag","to":"<userid>"}` (or `"ids":[…]`) writes a snapshot of the DHT,
+    Express and those friends' sessions to `diag.json`.
+  - `{"type":"notify","to":"<userid>","text":"…"}` sends one push banner through the
+    Express push gateway. It gets one attempt only: a push the gateway answered is
+    never sent again, and a failed one goes to `deadletter.jsonl`. It never waits
+    behind texts to the same friend.
+- **Files friends send** (inline from the phone apps, or transfers from JS peers, at
+  most 50 MiB, from friends only) are saved to `downloads/<time>-<name>`. Each also
+  gets an inbox line `{ts, from, text: "[audio] name (N bytes) saved to <path>", file}`.
+  A name is reduced to its last part, with only letters, digits, `_`, `.` and `-`,
+  and an existing file is never replaced.
+- **Canary.** `MESH-CANARY-REQ <id>` is answered with `MESH-CANARY-ACK <id>`, and an
+  answer is recorded in `canary.jsonl`. Neither reaches the inbox.
 
 ## Configuration
 

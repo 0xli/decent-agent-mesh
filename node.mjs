@@ -16,6 +16,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox, pinOutboxStart } from "./outbox.mjs";
+import { attachFileReceive, handleCanary } from "./commands.mjs";
 import { checkKeyFile, mergeMeshFriends, readKeyFile, secureFiles } from "./keyfile.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
@@ -348,6 +349,8 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     const _persistSeen = () => { try { writeFileSync(P(SEENF), JSON.stringify(Object.fromEntries(_seen))); } catch {} };
     peer.onText((msg) => {
       try {
+        // canary.sh traffic: answered or recorded in canary.jsonl, never in the inbox.
+        if (handleCanary({ peer, home, msg, log })) return;
         const key = _djb2(`${msg.pubkey}|${msg.text}`);
         const t = Date.now();
         for (const [k, ts] of _seen) if (t - ts > DEDUP_MS) _seen.delete(k);
@@ -358,6 +361,8 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
         log(`RECV ${msg.pubkey} (${via}): ${msg.text}`);
       } catch (e) { log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}`); }
     });
+    // Files from friends -> downloads/ + an inbox line (commands.mjs).
+    attachFileReceive({ peer, home, log });
     peer.onFriendRequest(async (req) => {
       try {
         const from = req.userid ?? req.pubkey;
