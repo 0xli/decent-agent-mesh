@@ -46,6 +46,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
 import { sentSummary } from "./outbox.mjs";
+import { splitMessage } from "./split.mjs";
 import { homeHolder } from "./node.mjs";
 
 // Leading global options: --id <name> picks a hosted identity, --host <dir> its host folder.
@@ -719,28 +720,11 @@ switch (cmd) {
   case "send": {
     if (a.length < 2) { console.error("usage: mesh send <userid> <text>"); process.exit(1); }
     // Carrier caps a message at 1373 bytes; peerd drops oversized sends.
-    // Chunk at a safe margin so long messages arrive as (i/n) parts.
-    const MAX = 1200;
+    // Long messages go as (i/n) parts, cut at a line or sentence end (split.mjs).
     const text = a.slice(1).join(" ");
-    if (Buffer.byteLength(text) <= MAX) {
-      out({ type: "send", to: a[0], text });
-      console.log(`queued -> ${a[0]}`);
-    } else {
-      const chunks = [];
-      let rest = text;
-      while (Buffer.byteLength(rest) > MAX) {
-        let cut = MAX;
-        while (Buffer.byteLength(rest.slice(0, cut)) > MAX) cut--;
-        const sp = rest.lastIndexOf(" ", cut);
-        if (sp > MAX / 2) cut = sp;
-        chunks.push(rest.slice(0, cut));
-        rest = rest.slice(cut).trimStart();
-      }
-      if (rest) chunks.push(rest);
-      chunks.forEach((c, i) =>
-        out({ type: "send", to: a[0], text: `(${i + 1}/${chunks.length}) ${c}` }));
-      console.log(`queued -> ${a[0]} in ${chunks.length} chunks (msg was ${Buffer.byteLength(text)} bytes; carrier cap 1373)`);
-    }
+    const parts = splitMessage(text);
+    for (const t of parts) out({ type: "send", to: a[0], text: t });
+    console.log(parts.length === 1 ? `queued -> ${a[0]}` : `queued -> ${a[0]} in ${parts.length} chunks (msg was ${Buffer.byteLength(text)} bytes; carrier cap 1373)`);
     break;
   }
   case "friend": {

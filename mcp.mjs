@@ -23,6 +23,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { splitMessage } from "./split.mjs";
 
 export const SERVER = { name: "agent-mesh", version: "0.1.0" };
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -88,21 +89,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
       await new Promise((r) => setTimeout(r, 500));
     }
   }
-  const chunk = (text) => {
-    if (Buffer.byteLength(text) <= MAX_CHUNK) return [text];
-    const parts = [];
-    let rest = text;
-    while (Buffer.byteLength(rest) > MAX_CHUNK) {
-      let cut = MAX_CHUNK;
-      while (Buffer.byteLength(rest.slice(0, cut)) > MAX_CHUNK) cut--;
-      const sp = rest.lastIndexOf(" ", cut);
-      if (sp > MAX_CHUNK / 2) cut = sp;
-      parts.push(rest.slice(0, cut));
-      rest = rest.slice(cut).trimStart();
-    }
-    if (rest) parts.push(rest);
-    return parts.map((c, i) => `(${i + 1}/${parts.length}) ${c}`);
-  };
+  const chunk = (text) => splitMessage(text, MAX_CHUNK);
   const isUserid = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{43,44}$/.test(s);
   const isAddress = (s) => typeof s === "string" && /^[1-9A-HJ-NP-Za-km-z]{50,56}$/.test(s);
   const readCursor = () => Number(readText(".inbox.read").trim()) || 0;
