@@ -347,15 +347,20 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     let _seen = new Map();
     try { if (existsSync(P(SEENF))) _seen = new Map(Object.entries(JSON.parse(readFileSync(P(SEENF), "utf8")))); } catch {}
     const _persistSeen = () => { try { writeFileSync(P(SEENF), JSON.stringify(Object.fromEntries(_seen))); } catch {} };
+    // An offline (Express) message is deleted from the relay only after this
+    // handler returns (peer >= 0.1.196): a store that fails must THROW, so the
+    // relay keeps it and hands it over again (same msg.offlineId). So: write
+    // the inbox line first, mark it seen only after, and never swallow a
+    // failed write.
     peer.onText((msg) => {
+      // canary.sh traffic: answered or recorded in canary.jsonl, never in the inbox.
+      if (handleCanary({ peer, home, msg, log })) return;
+      const key = _djb2(`${msg.pubkey}|${msg.text}`);
+      const offlineKey = msg.offlineId ? `o:${msg.offlineId}` : undefined;
+      const t = Date.now();
+      for (const [k, ts] of _seen) if (t - ts > DEDUP_MS) _seen.delete(k);
+      if (_seen.has(key) || (offlineKey && _seen.has(offlineKey))) { log(`DEDUP drop ${msg.pubkey}: ${msg.text.slice(0, 48)}`); return; }
       try {
-        // canary.sh traffic: answered or recorded in canary.jsonl, never in the inbox.
-        if (handleCanary({ peer, home, msg, log })) return;
-        const key = _djb2(`${msg.pubkey}|${msg.text}`);
-        const t = Date.now();
-        for (const [k, ts] of _seen) if (t - ts > DEDUP_MS) _seen.delete(k);
-        if (_seen.has(key)) { log(`DEDUP drop ${msg.pubkey}: ${msg.text.slice(0, 48)}`); return; }
-        _seen.set(key, t); _persistSeen();
         const via = msg.via ?? "online";
         // A picture a Beagle group relays as text ("Name: {"fileName":…,"data":"<base64>"}") goes to
         // downloads/ like a direct file; the inbox gets "Name: [image] x.jpg (N bytes) saved to <path>".
@@ -363,11 +368,20 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
         const text = f ? f.text : msg.text;
         appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text, via, ...(f?.file ? { file: f.file } : {}) }) + "\n");
         log(`RECV ${msg.pubkey} (${via}): ${text}`);
-      } catch (e) { log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}`); }
+      } catch (e) {
+        log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}${msg.via === "offline" ? " (stays on the relay, retried)" : ""}`);
+        throw e;
+      }
+      _seen.set(key, t);
+      if (offlineKey) _seen.set(offlineKey, t);
+      _persistSeen();
     });
     // Files from friends -> downloads/ + an inbox line (commands.mjs).
     attachFileReceive({ peer, home, log });
-    peer.onFriendRequest(async (req) => {
+    // Same rule as onText: the request is stored (requests.jsonl) before this
+    // returns, and a failed write throws. The auto-accept is network work, so
+    // it runs after, without holding the relay's delete.
+    peer.onFriendRequest((req) => {
       try {
         const from = req.userid ?? req.pubkey;
         // name/description/avatar travel in the request; the web view shows them on the request card.
@@ -379,10 +393,14 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
         appendFileSync(P("requests.jsonl"), JSON.stringify({ ts: now(), from, hello: req.hello ?? "", ...extra }) + "\n");
         log(`FRIEND-REQ ${from} "${req.hello ?? ""}"`);
         if (allow().some((a) => from?.includes(a) || a.includes(from))) {
-          try { await peer.acceptFriendRequest(req.pubkey); log(`AUTO-ACCEPTED ${from}`); }
-          catch (e) { log(`accept failed: ${e.message}`); }
+          peer.acceptFriendRequest(req.pubkey).then(
+            () => log(`AUTO-ACCEPTED ${from}`),
+            (e) => log(`accept failed: ${e?.message ?? e}`));
         }
-      } catch (e) { log(`friend request not handled: ${e?.message ?? e}`); }
+      } catch (e) {
+        log(`friend request not stored: ${e?.message ?? e}`);
+        throw e;
+      }
     });
 
     await peer.start();

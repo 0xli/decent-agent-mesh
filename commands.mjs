@@ -119,11 +119,16 @@ export function inlineFileText({ home, from, text, log = () => {} }) {
 
 /** Inline files (Beagle phone apps) and file transfers (JS peers) from friends. Register before peer.start(). */
 export function attachFileReceive({ peer, home, log = () => {} }) {
-  const save = (from, name, data, type, via) => {
+  const save = (from, name, data, type, via, rethrow = false) => {
     try { saveIncomingFile({ peer, home, from, name, data, type, via, log }); }
-    catch (e) { log(`FILE save failed: ${e?.message ?? e}`); }
+    catch (e) {
+      log(`FILE save failed: ${e?.message ?? e}${rethrow ? " (stays on the relay, retried)" : ""}`);
+      if (rethrow) throw e;
+    }
   };
-  peer.onInlineFile?.((evt) => save(evt.pubkey, evt.name, evt.data, evt.fileType, `inline ${evt.via}`));
+  // An offline file is deleted from the relay only after this returns
+  // (peer >= 0.1.196): a failed save throws so the relay keeps it.
+  peer.onInlineFile?.((evt) => save(evt.pubkey, evt.name, evt.data, evt.fileType, `inline ${evt.via}`, evt.via === "offline"));
   peer.onFile?.((offer) => {
     if (!isFriend(peer, offer.friendId) || offer.size > FILE_MAX) { log(`FILE offer refused ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`); return; }
     try { peer.acceptFile(offer.friendId, offer.fileNumber); log(`FILE offer accepted ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`); }

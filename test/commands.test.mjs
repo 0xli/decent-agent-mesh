@@ -284,6 +284,36 @@ test("node.mjs writes the group picture's short text (and file) to the inbox, no
   assert.ok(line.includes("file: f.file"), line);
 });
 
+test("node.mjs: an offline message is marked seen only after its inbox line is written, and a failed write throws", () => {
+  // peer >= 0.1.196 deletes an offline message from the relay only after onText returns. If the
+  // seen mark came first, a failed write would make the relay's re-delivery a "duplicate": lost.
+  const src = readFileSync(new URL("../node.mjs", import.meta.url), "utf8");
+  const onText = src.indexOf("peer.onText(");
+  const end = src.indexOf("peer.onFriendRequest(", onText);
+  const body = src.slice(onText, end);
+  const append = body.indexOf('appendFileSync(P("inbox.jsonl")');
+  assert.ok(append > 0);
+  assert.ok(body.indexOf("_seen.set(") > append, "seen mark after the append");
+  assert.ok(body.includes("throw e"), "a failed write is rethrown");
+  assert.ok(body.includes("msg.offlineId"), "re-deliveries dedupe on offlineId");
+  const req = src.slice(end, src.indexOf("await peer.start()", end));
+  assert.ok(req.includes("throw e"), "a failed requests.jsonl write is rethrown");
+  assert.ok(!/await peer\.acceptFriendRequest/.test(req), "the auto-accept does not hold the relay's delete");
+});
+
+test("offline inline file: a failed save throws (the relay keeps it); an online one is only logged", () => {
+  const h = home(); const logs = [];
+  let handler;
+  const peer = { onInlineFile: (cb) => { handler = cb; }, friends: () => [{ pubkey: B, userid: B }] };
+  const notADir = join(h.dir, "a-file");
+  writeFileSync(notADir, "x");                 // downloads/ cannot be made under it
+  attachFileReceive({ peer, home: notADir, log: (l) => logs.push(l) });
+  const evt = (via) => ({ pubkey: B, name: "a.png", data: new Uint8Array([1, 2, 3]), fileType: "image", via });
+  assert.throws(() => handler(evt("offline")));
+  assert.doesNotThrow(() => handler(evt("online")));
+  assert.equal(logs.filter((l) => l.includes("FILE save failed")).length, 2);
+});
+
 // ---- canary -----------------------------------------------------------------------------
 
 test("canary: a request is answered, an answer goes to canary.jsonl, neither to the inbox", async () => {
