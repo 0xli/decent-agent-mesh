@@ -23,6 +23,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { createNameService } from "./names.mjs";
 import { splitMessage } from "./split.mjs";
 
 export const SERVER = { name: "agent-mesh", version: "0.1.0" };
@@ -31,17 +32,21 @@ const MAX_LINE = 256 * 1024;
 const MAX_CHUNK = 1200; // bytes per mesh message; Carrier caps at 1373 (same margin as `mesh send`)
 const MAX_TEXT = 8000; // bytes per `send` call, before chunking
 const RECEIPT_WAIT_MS = 25_000;
-const NAMES_URL = process.env.MESH_NAMES_URL || "https://ens-gateway.beaglechat.workers.dev";
+// beagles.eth: ens.beagle.chat first, the old workers.dev address only when that does not answer
+// (names.mjs, feedback#293). MESH_NAMES_URL names one host and then wins.
+const NAMES = createNameService({ hosts: process.env.MESH_NAMES_URL ? [process.env.MESH_NAMES_URL] : null });
 
 /** report, @report, report.beagles.eth, report.beagle.chat -> { address, name } or { error }. */
-export async function resolveBeaglesName(input, fetchImpl = fetch) {
+export async function resolveBeaglesName(input, fetchImpl = null) {
   let name = String(input || "").trim().toLowerCase().replace(/^@/, "").replace(/\.+$/, "");
   name = name.replace(/\.(beagle\.eth|beagles\.chat|beagle\.chat)$/, ".beagles.eth");
   if (!name.includes(".")) name += ".beagles.eth";
   if (!/^[a-z0-9-]{1,63}\.beagles\.eth$/.test(name)) return { error: "that name is not a beagles.eth name" };
+  const names = fetchImpl ? createNameService({ fetchImpl }) : NAMES;
   let rec;
   try {
-    const r = await fetchImpl(`${NAMES_URL}/get/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(15000) });
+    const r = await names.read(`/get/${encodeURIComponent(name)}`);
+    if (r.status === 404) return { error: `${name} is not registered` };
     rec = r.ok ? await r.json() : null;
   } catch (e) {
     return { error: `could not look up ${name}: ${e.message}` };
