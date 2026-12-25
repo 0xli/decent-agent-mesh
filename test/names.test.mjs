@@ -61,3 +61,41 @@ test("resolveBeaglesName: found via the fallback; 404 = not registered; unreacha
   const r = await resolveBeaglesName("report", k.fetchImpl);
   assert.match(r.error, /could not look up report\.beagles\.eth: the beagles\.eth name service is unreachable/);
 });
+
+// feedback#293 review: a 2xx whose body stalls or is not JSON is no answer; a text 404 is an answer.
+function bodyFake(plan) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const host = new URL(url).origin;
+    calls.push(host);
+    const v = plan[host];
+    if (v === "stall") {
+      const body = new ReadableStream({ start(c) {
+        c.enqueue(new TextEncoder().encode('{"from":'));
+        init.signal?.addEventListener("abort", () => c.error(Object.assign(new Error("timed out"), { name: "TimeoutError" })));
+      } });
+      return new Response(body, { status: 200 });
+    }
+    if (v === "html") return new Response("<html>Sign in to this Wi-Fi</html>", { status: 200 });
+    if (v === "text404") return new Response("Name not found", { status: 404 });
+    return new Response(JSON.stringify({ from: host }), { status: v });
+  };
+  return { fetchImpl, calls };
+}
+
+test("readJson: a stalled body or an HTML page on a 2xx is no answer; a text 404 is an answer", async () => {
+  const realTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = () => realTimeout.call(AbortSignal, 20);
+  try {
+    let k = bodyFake({ [NAME_HOST]: "stall", [NAME_HOST_OLD]: 200 });
+    assert.deepEqual(await createNameService({ fetchImpl: k.fetchImpl }).readJson("/x"), { status: 200, data: { from: NAME_HOST_OLD } });
+    assert.deepEqual(k.calls, [NAME_HOST, NAME_HOST_OLD]);
+    k = bodyFake({ [NAME_HOST]: "html", [NAME_HOST_OLD]: "stall" });
+    await assert.rejects(createNameService({ fetchImpl: k.fetchImpl }).readJson("/x"), NameServiceUnreachable);
+    k = bodyFake({ [NAME_HOST]: "text404", [NAME_HOST_OLD]: 200 });
+    assert.deepEqual(await createNameService({ fetchImpl: k.fetchImpl }).readJson("/x"), { status: 404, data: null });
+    assert.deepEqual(k.calls, [NAME_HOST]);
+  } finally {
+    AbortSignal.timeout = realTimeout;
+  }
+});

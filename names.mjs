@@ -25,7 +25,7 @@ export class NameServiceUnreachable extends Error {
 
 const retryable = (status) => status >= 500 || status === 429;
 
-/** { read(path), write(path, init), order() }. read throws NameServiceUnreachable. */
+/** { read(path), readJson(path), write(path, init), order() }. Reads throw NameServiceUnreachable. */
 export function createNameService({ fetchImpl = fetch, hosts = null, now = () => Date.now() } = {}) {
   const fixed = Array.isArray(hosts) && hosts.length ? hosts.map((h) => String(h).replace(/\/+$/, "")) : null;
   let oldFirstUntil = 0;
@@ -33,23 +33,37 @@ export function createNameService({ fetchImpl = fetch, hosts = null, now = () =>
   const ask = (host, path, init) =>
     fetchImpl(host + path, { ...init, signal: AbortSignal.timeout(host === NAME_HOST ? NAME_READ_MS : NAME_READ_OLD_MS) });
 
-  async function read(path) {
+  // `json`: the body is read too (AbortSignal.timeout covers it). A 2xx whose body stalls or is not
+  // JSON (a page some network put in its place) is no answer, never "free" or "no name"; a non-2xx
+  // body that is not JSON gives data null.
+  async function first(path, init, json) {
     const list = order();
     let last = "";
     for (const host of list) {
-      let r;
-      try { r = await ask(host, path, { method: "GET" }); }
+      let r, data;
+      try { r = await ask(host, path, { ...init, method: "GET" }); }
       catch (e) { last = `${host}: ${e?.name === "TimeoutError" || e?.name === "AbortError" ? "no answer" : e?.message || e}`; continue; }
       if (retryable(r.status)) { last = `${host}: HTTP ${r.status}`; continue; }
+      if (json) {
+        try { data = await r.json(); }
+        catch (e) {
+          if (r.ok) { last = `${host}: ${e?.name === "TimeoutError" || e?.name === "AbortError" ? "no answer" : `HTTP ${r.status} with no readable JSON`}`; continue; }
+          data = null;
+        }
+      }
       if (!fixed) {
         if (host === NAME_HOST_OLD && list[0] === NAME_HOST) oldFirstUntil = now() + OLD_FIRST_MS;
         if (host === NAME_HOST && list[0] === NAME_HOST_OLD) oldFirstUntil = 0;
       }
-      return r;
+      return { r, data };
     }
     throw new NameServiceUnreachable(last);
   }
+  /** GET `path`: the Response of whichever address answered. */
+  async function read(path, init = {}) { return (await first(path, init, false)).r; }
+  /** GET `path` as JSON: { status, data } of whichever address gave a readable answer. */
+  async function readJson(path) { const { r, data } = await first(path, {}, true); return { status: r.status, data }; }
 
   const write = (path, init) => ask(order()[0], path, init);
-  return { read, write, order };
+  return { read, readJson, write, order };
 }

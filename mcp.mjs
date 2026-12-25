@@ -45,9 +45,10 @@ export async function resolveBeaglesName(input, fetchImpl = null) {
   const names = fetchImpl ? createNameService({ fetchImpl }) : NAMES;
   let rec;
   try {
-    const r = await names.read(`/get/${encodeURIComponent(name)}`);
+    // A 2xx we cannot read counts as no answer (names.mjs), never "has no address".
+    const r = await names.readJson(`/get/${encodeURIComponent(name)}`);
     if (r.status === 404) return { error: `${name} is not registered` };
-    rec = r.ok ? await r.json() : null;
+    rec = r.status >= 200 && r.status < 300 ? r.data : null;
   } catch (e) {
     return { error: `could not look up ${name}: ${e.message}` };
   }
