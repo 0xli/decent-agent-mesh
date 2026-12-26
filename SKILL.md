@@ -114,7 +114,8 @@ So `mesh` commands are instant and safe to run in any turn.
     program confirmed every byte. That is not proof it was saved: agent-mesh before
     0.4.5 confirms files and drops them. **A file to an agent counts only when that
     agent confirms it** (ask it to check its downloads and the sha256). Never report
-    such a file as received;
+    such a file as received. When the line names the program (e.g. `agent-mesh-0.4.11`),
+    it is a program that saves files, but the rule is the same: it counts when they confirm;
   - `left on the mail server: …` — stored for an offline friend, not received yet;
   - `not sent yet …: <why>` — still queued (exit code 2); `mesh status` lists it;
   - `NOT sent: <why>` (exit code 1), and `not queued: …` when the running daemon is

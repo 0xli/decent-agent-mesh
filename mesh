@@ -873,9 +873,10 @@ switch (cmd) {
       const d = r.done, sha = d.sha256 ? `, sha256 ${d.sha256.slice(0, 16)}…` : "";
       const code = d.delivery === "received" || d.delivery === "mail-server" ? 0 : d.delivery === "delivered" ? 3 : 2;
       const kept = d.kept ?? (d.delivery === "received" ? "yes" : d.delivery === "delivered" ? "unconfirmed" : "not yet");
-      if (o.json) json({ delivery: d.delivery, kept, via: d.via ?? null, sha256: d.sha256 ?? null }, code);
+      if (o.json) json({ delivery: d.delivery, kept, ...(d.saves ? { saves: d.saves } : {}), ...(d.program ? { program: d.program } : {}), via: d.via ?? null, sha256: d.sha256 ?? null }, code);
       const how = d.via === "transfer" ? "by direct transfer, every byte acknowledged" : d.via === "live" ? "sent live, receipt from their client" : "picked up from the mail server, receipt from their client";
       if (d.delivery === "received") console.log(`received: ${what} -> ${who} (a Beagle phone app, which keeps every file), ${how}${sha}`);
+      else if (d.delivery === "delivered" && d.saves === "yes") console.log(`delivered, kept UNCONFIRMED: ${what} -> ${who}, ${how}. Their program (${d.program}) saves the files it receives; kept is confirmed only when they confirm it is in their downloads${sha}`);
       else if (d.delivery === "delivered") console.log(`delivered, kept UNCONFIRMED: ${what} -> ${who}, ${how}. Their program confirmed every byte; it is saved for certain only if it runs agent-mesh 0.4.5 or later, or a current agentnet / beagle (agent-mesh before 0.4.5 confirms files and drops them). Ask them to confirm it is in their downloads${sha}`);
       else if (d.delivery === "mail-server") console.log(`left on the mail server: ${what} -> ${who} is offline; the file waits there and is delivered when they come online (not received yet)${sha}`);
       else if (d.delivery === "unconfirmed") console.log(`sent live but not confirmed: ${what} -> ${who}'s app took it, its device did not acknowledge it${sha}`);

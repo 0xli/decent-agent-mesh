@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createOutbox as create, OUTBOX_COMMANDS, fileSummary } from "../outbox.mjs";
-import { inlineEnvelope, keepsFiles, MAIL_HARD_MAX } from "../files-send.mjs";
+import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX } from "../files-send.mjs";
 import { safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
@@ -56,7 +56,7 @@ function fakePeer({ friends, transfer = () => "complete", inline = async () => (
       setTimeout(() => {
         on.progress?.({ friendId: to, fileId: o.fileId, received: Math.floor(data.length / 2), total: data.length, sending: true });
         if (what === "complete") on.complete?.({ friendId: to, fileId: o.fileId, name: o.name, size: data.length, sending: true });
-        else on.cancel?.({ friendId: to, fileId: o.fileId, sending: true, reason: what });
+        else on.cancel?.({ friendId: to, fileId: o.fileId, sending: true, ...(what === "kill" ? {} : { reason: what }) });
       }, 5);
       return o.fileId;
     },
@@ -492,4 +492,60 @@ test("package: every local module that a packaged file imports is in package.jso
     }
   }
   assert.deepEqual(missing, []);
+});
+
+// ---- 0.4.11 -----------------------------------------------------------------------------------
+
+const bigForInline = () => Buffer.alloc(Math.ceil(MAIL_HARD_MAX * 3 / 4) + 10, 3); // past every message: transfer only
+
+test("the friend's program refuses the transfer while online (KILL): one more try, then not sent, not 72 h of offers", async () => {
+  const h = home(), peer = fakePeer({ transfer: () => "kill" });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 50, retryMaxMs: 50 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("refused.bin", bigForInline()), ref: "k1" });
+  await until(() => h.dead().length === 1, 4000, "dead letter");
+  assert.match(h.dead()[0].error, /^the friend's program refused it \(twice, while the friend was online\)/);
+  assert.equal(peer.calls.filter((c) => c.fn === "transfer").length, 2);
+  assert.equal(peer.calls.filter((c) => c.fn === "inline").length, 0, "nothing past the message cap goes inline");
+  await sleep(200);
+  assert.equal(peer.calls.length, 2, "no third offer");
+});
+
+test("a lost connection is not a refusal: the job keeps its retries", async () => {
+  const h = home(), peer = fakePeer({ transfer: () => "peer-offline" });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 50, retryMaxMs: 50 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("lost.bin", bigForInline()), ref: "k2" });
+  await until(() => peer.calls.filter((c) => c.fn === "transfer").length >= 3, 4000, "three offers");
+  assert.equal(h.dead().length, 0);
+});
+
+test("a friend that names itself agent-mesh >= 0.4.5 is a program that saves files; still 'kept unconfirmed'", async () => {
+  assert.equal(savesFiles({ appVersion: "agent-mesh-0.4.11" }), "agent-mesh-0.4.11");
+  assert.equal(savesFiles({ appVersion: "agent-mesh-0.4.5" }), "agent-mesh-0.4.5");
+  assert.equal(savesFiles({ appVersion: "agent-mesh-1.0.0" }), "agent-mesh-1.0.0");
+  for (const v of ["agent-mesh-0.4.4", "agent-mesh-0.3.9", "peer-0.1.197", "lan-0.1.339", "", undefined]) assert.equal(savesFiles({ appVersion: v }), null, String(v));
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, userid: B, status: "online", protoVersion: 2, platform: "darwin", appVersion: "agent-mesh-0.4.11" }] });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: h.file("s.md", "s"), ref: "s1" });
+  await until(() => h.sent().length === 1);
+  const r = h.sent()[0];
+  assert.deepEqual([r.delivery, r.kept, r.saves, r.program], ["delivered", "unconfirmed", "yes", "agent-mesh-0.4.11"]);
+});
+
+test("the daemon names itself in appVersion; hosted sessions keep the SDK default", () => {
+  const node = readFileSync(new URL("../node.mjs", import.meta.url), "utf8");
+  assert.match(node, /appVersion: `agent-mesh-\$\{MESH_VERSION\}`/);
+  const mem = readFileSync(new URL("../memnode.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(mem, /appVersion/);
+});
+
+test("cli: delivered to a program that saves files says so, and kept stays unconfirmed (exit 3)", async () => {
+  const h = cliHome({ commands: OUTBOX_COMMANDS });
+  const r = await cliWith(h, ["send-file", B, h.file("p.md", "p"), "--json"], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "delivered", kept: "unconfirmed", saves: "yes", program: "agent-mesh-0.4.11", via: "transfer" }) + "\n"));
+  assert.equal(r.status, 3);
+  const o = JSON.parse(r.stdout);
+  assert.deepEqual([o.delivery, o.kept, o.saves, o.program], ["delivered", "unconfirmed", "yes", "agent-mesh-0.4.11"]);
+  const t = await cliWith(h, ["send-file", B, h.file("q.md", "q")], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "delivered", kept: "unconfirmed", saves: "yes", program: "agent-mesh-0.4.11", via: "transfer" }) + "\n"));
+  assert.match(t.stdout, /^delivered, kept UNCONFIRMED: "q\.md" .*Their program \(agent-mesh-0\.4\.11\) saves the files it receives; kept is confirmed only when they confirm/);
 });

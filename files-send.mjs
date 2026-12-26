@@ -69,7 +69,8 @@ function transfers(peer) {
   peer.onFileProgress?.((p) => { if (p?.sending) { const x = waiting.get(k(p.friendId, p.fileId)); if (x) x.acked = p.received; } });
   peer.onFileComplete?.((p) => { if (p?.sending) waiting.get(k(p.friendId, p.fileId))?.done({ ok: true }); });
   peer.onFileCancel?.((p) => {
-    if (p?.sending) waiting.get(k(p.friendId, p.fileId))?.done({ ok: false, reason: p.reason ?? "the friend cancelled it", error: p.error });
+    // No reason = the friend's side sent FILECONTROL KILL: its program refused (or stopped) it.
+    if (p?.sending) waiting.get(k(p.friendId, p.fileId))?.done({ ok: false, reason: p.reason ?? "the friend cancelled it", refused: !p.reason, error: p.error });
   });
   w = {
     wait(friend, fileId, ms) {
@@ -167,9 +168,20 @@ export function keepsFiles(friend) {
   const p = String(friend?.platform ?? "").toLowerCase();
   return p === "ios" || p === "android";
 }
+// From 0.4.11 agent-mesh names itself in appVersion ("agent-mesh-0.4.11"). Every agent-mesh from
+// 0.4.5 on saves the files it receives, so such a friend is "a program that saves files". That is
+// not the word "kept": its receipt is still the SDK's, so kept stays "unconfirmed" until the agent
+// itself confirms. Other agents (agentnet, beagle, older agent-mesh) send "peer-<version>": unknown.
+export function savesFiles(friend) {
+  const m = /^agent-mesh-(\d+)\.(\d+)\.(\d+)/.exec(String(friend?.appVersion ?? ""));
+  if (!m) return null;
+  const [a, b, c] = m.slice(1).map(Number);
+  return a > 0 || b > 4 || (b === 4 && c >= 5) ? String(friend.appVersion) : null;
+}
 function outcome(f, via, base, extra = {}) {
-  return keepsFiles(f) ? { delivery: "received", kept: "yes", via, ...base, ...extra }
-    : { delivery: "delivered", kept: "unconfirmed", via, ...base, ...extra };
+  if (keepsFiles(f)) return { delivery: "received", kept: "yes", via, ...base, ...extra };
+  const program = savesFiles(f);
+  return { delivery: "delivered", kept: "unconfirmed", saves: program ? "yes" : "unknown", ...(program ? { program } : {}), via, ...base, ...extra };
 }
 
 async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha }) {
@@ -202,7 +214,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
       log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
       const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
       if (r.ok) return outcome(f, "transfer", base, { ms: Date.now() - t0 });
-      state.transfer = { reason: r.reason, acked: r.acked, ...(r.error ? { error: r.error } : {}) };
+      state.transfer = { reason: r.reason, acked: r.acked, ...(r.refused ? { refused: true } : {}), ...(r.error ? { error: r.error } : {}) };
       log(`SEND-FILE ${id}: ${name} transfer ended at ${r.acked}/${data.length} bytes (${r.reason})`);
     } else if (!state.transfer) state.transfer = { reason: "no transfer slot (or the friend went offline)" };
   }
@@ -245,7 +257,14 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
   }
   if (overHard) state.overLimit = true;
 
-  // 3. Nothing took it: wait for the friend to be online, then a direct transfer.
+  // 3. Nothing took it. A transfer the friend's program refused while the friend is online (KILL,
+  // e.g. over its size limit) is a refusal, not a network fault: tried once more, then given up,
+  // instead of offered again for days. A lost connection keeps its retries.
+  if (online && state.transfer?.refused) {
+    state.refusals = (state.refusals ?? 0) + 1;
+    if (state.refusals >= 2) throw permanent("the friend's program refused it (twice, while the friend was online)");
+    throw new Error("the friend's program refused it; trying once more");
+  }
   job.waitOnline = true;
   const why = state.overLimit ? `over the mail server's limit (${data.length} bytes)`
     : !hasExpress ? "no mail server configured" : state.transfer?.reason ?? "not sent";

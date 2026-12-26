@@ -331,6 +331,10 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     peer = await Peer.create({
       keyFile: P("peer.save"), bootstrapNodes: BOOTSTRAPS, expressNodes: EXPRESS, tcpOnlyBootstrap: TCP_ONLY,
       compatibilityMode: "legacy", debugLabel: NAME, ...toPeerOptions(PROFILE, DEFAULT_NAME),
+      // "the app and its version" (manual: carrier-messaging.md, app_version), e.g. "agent-mesh-0.4.11".
+      // A sender reads it to know this program saves the files it receives (from 0.4.5 on).
+      // Hosted --via sessions (memnode.mjs) keep the SDK default: they save no files.
+      ...(MESH_VERSION ? { appVersion: `agent-mesh-${MESH_VERSION}` } : {}),
     });
     if (stopped) { await peer.stop().catch(() => {}); return; }
     if (TCP_ONLY) log(`tcp-only: no UDP; network through TCP relays (${BOOTSTRAPS.length} bootstrap nodes)`);

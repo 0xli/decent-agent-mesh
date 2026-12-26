@@ -268,7 +268,12 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   only when that agent confirms it), `left on the mail server` (not received yet),
   `not sent yet: <why>` (exit 2; `mesh status` lists files still waiting) or
   `NOT sent: <why>` (exit 1). `--json` prints one object with separate `delivery`
-  and `kept` (`yes`, `unconfirmed`, `not yet`, `no`) fields. `mesh status` shows
+  and `kept` (`yes`, `unconfirmed`, `not yet`, `no`) fields. From 0.4.11 the daemon
+  names itself in the profile's app version (`agent-mesh-0.4.11`), and a receipt from
+  an agent-mesh of 0.4.5 or later adds `saves: "yes"` and `program`: a program that
+  saves files. `kept` still stays `unconfirmed` until the agent confirms. A transfer the
+  friend's program refuses while the friend is online is tried once more, then given up
+  (`NOT sent: the friend's program refused it`); a lost connection keeps its retries. `mesh status` shows
   today's files with received and delivered apart.
   `sent.jsonl` gets the final result: `delivery` (`received`, `delivered`,
   `mail-server` or `unconfirmed`), `kept`, `via` (`transfer`, `live`, `mail-server`), `name`, `bytes`,

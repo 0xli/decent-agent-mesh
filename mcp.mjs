@@ -166,7 +166,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
         const end = Date.now() + receiptWaitMs;
         for (;;) {
           const done = jsonl("sent.jsonl").find((r) => r.line === no);
-          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), via: done.via };
+          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), ...(done.saves ? { saves: done.saves } : {}), ...(done.program ? { program: done.program } : {}), via: done.via };
           const dead = jsonl("deadletter.jsonl").find((r) => r.line === no);
           if (dead) return { to, toName: nameOf(to), name: fileName, delivery: "failed", error: dead.error };
           if (Date.now() >= end) {
