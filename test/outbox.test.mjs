@@ -97,6 +97,18 @@ test("a friend that looks online but never ACKs falls back to Express with the s
   h.done();
 });
 
+test("no ACK but the SDK left the text on Express: \"offline\", not \"acked\", and no second Express copy", async () => {
+  const h = home();
+  const peer = fakePeer([v2(B)], { untilAck: async (_t, _x, o) => { await sleep(200); return { deliveryId: o.deliveryId, delivery: "offline" }; } });
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: true, ...fast });
+  ob.start(); h.put({ type: "send", to: B, text: "stored, not received" });
+  await until(() => h.sent().length === 1);
+  await sleep(100); ob.stop();
+  assert.equal(h.sent()[0].delivery, "offline");
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["untilAck"]);
+  h.done();
+});
+
 test("an offline friend never blocks messages to other friends (no Express at all)", async () => {
   const h = home();
   // B's daemon is gone and there is no Express to fall back to: every attempt to B fails.

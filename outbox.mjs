@@ -71,8 +71,10 @@ export async function deliverText({ peer, to, text, deliveryId, hasExpress, cfg 
     // drops a second copy with the same deliveryId.
     if (f.status === "online") {
       try {
-        await peer.sendTextUntilAck(id, text, { deliveryId, timeoutMs: cfg.ackTimeoutMs, retryIntervalMs: cfg.ackRetryMs });
-        return "acked";
+        const r = await peer.sendTextUntilAck(id, text, { deliveryId, timeoutMs: cfg.ackTimeoutMs, retryIntervalMs: cfg.ackRetryMs });
+        // No ACK in time but the SDK left it on Express (peer 0.1.197 returns delivery "offline"):
+        // stored, not received. Only an ACK is "acked".
+        return r?.delivery === "offline" ? "offline" : "acked";
       } catch (e) {
         if (!hasExpress) throw e;
         log(`no ACK from ${id} within ${cfg.ackTimeoutMs / 1000}s (${e.message}); posting to Express`);
