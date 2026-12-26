@@ -384,7 +384,7 @@ identity-per-role model, reliability notes).
 ## Requirements
 
 - Node.js ≥ 20
-- `@decentnetwork/peer` ^0.1.196 (installed with the package). npm's `latest` tag can sit behind a published version (`latest` was 0.1.191 while 0.1.194 was already on `next`); this package depends on the version it was released against.
+- `@decentnetwork/peer` 0.1.199, pinned exactly (installed with the package). npm's `latest` tag can sit behind a published version (`latest` was 0.1.191 while 0.1.194 was already on `next`); this package depends on the version it was released against.
 
 When `@decentnetwork/peer` is published, publish agent-mesh in the same pass: bump this dependency to that version, bump the patch version, and `npm publish`. That is the same practice `@decentnetwork/lan` follows (its release checklist is `PUBLISH.md` in the decentlan repo: the peer dependency is updated to the SDK just published, then lan is published).
 
