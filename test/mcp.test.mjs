@@ -16,7 +16,7 @@ const FRIEND = "5uJ3x2N9aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 44 base58 char
 const STRANGER = "9ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
 const ADDRESS = "by7wXqRijyBjz79tQtfmBx6CiQ1Y2rhdDUojYugE4LXk2XaNX1WJ";
 const SECRET = "ab".repeat(32);
-const TOOLS = ["status", "inbox", "send", "friends", "friend", "whoami", "friend_request", "accept"];
+const TOOLS = ["status", "inbox", "send", "send_file", "friends", "friend", "whoami", "friend_request", "accept"];
 
 function fakeHome() {
   const home = mkdtempSync(join(tmpdir(), "mesh-mcp-"));

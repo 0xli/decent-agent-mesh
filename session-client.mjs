@@ -29,7 +29,7 @@
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkState, saveMeshState, secureFiles, sessionBlob, KEY_FORMAT, MESH_FILE } from "./keyfile.mjs";
-import { createOutbox, pinOutboxStart } from "./outbox.mjs";
+import { createOutbox, pinOutboxStart, OUTBOX_COMMANDS } from "./outbox.mjs";
 import { watchProfile, readProfile, toUserInfo } from "./profile.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME;
@@ -57,7 +57,10 @@ const writeStatus = (online, extra = {}) => {
     writeFileSync(P("status.json"), JSON.stringify({
       name: last?.profile?.name || NAME, address: last?.address ?? null, userid: last?.userid ?? null, online,
       joined: !!last?.joined, express: last?.express ?? [], profile: last?.profile ?? null, pid: process.pid,
-      via: BASE, session: online, ...extra, ts: now(),
+      via: BASE, session: online,
+      // No file calls over an HTTPS session: the command line refuses file commands here.
+      commands: OUTBOX_COMMANDS.filter((t) => !["file", "inline-file", "send-file"].includes(t)),
+      ...extra, ts: now(),
     }, null, 2));
   } catch {}
 };

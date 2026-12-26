@@ -20,6 +20,10 @@
 //                                 block until a message is unread, print it (not marked read)
 //   mesh hook [--path]            Claude Code Stop hook ("command": "mesh hook")
 //   mesh send <userid> <text>     queue a text (daemon sends via warm conn)
+//   mesh send-file <userid> <path> [--name <name>] [--wait S]
+//                                 send a file to a friend, online or offline (direct transfer, else
+//                                 the mail server); waits up to S s (default 20) and says what became
+//                                 of it. Received files land in <home>/downloads/
 //   mesh friend <address|name> [hello] queue a friend request; a name is a beagles.eth name ("report")
 //   mesh accept <userid>          queue accept of a pending friend request
 //   mesh requests                 print incoming friend requests
@@ -40,9 +44,10 @@
 //   --host <dir> / MESH_HOST_DIR  the host folder (default ~/.decent-mesh-host)
 // DECENT_PEER_HOME=<a hosted home> works too: start/stop/restart then go through its host.
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
 import { sentSummary } from "./outbox.mjs";
@@ -88,7 +93,22 @@ const HERE = fileURLToPath(new URL(".", import.meta.url));
 const P = (f) => join(HOME, f);
 const rd = (f) => existsSync(P(f)) ? readFileSync(P(f), "utf8") : "";
 const jsonl = (f) => rd(f).split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-const out = (o) => appendFileSync(P("outbox.jsonl"), JSON.stringify(o) + "\n");
+// Commands every daemon since 0.4.5 runs; a daemon that writes "commands" in status.json says itself.
+const LEGACY_COMMANDS = ["send", "friend", "accept", "file", "inline-file", "diag", "notify"];
+// Why the running daemon would not run this command type (null: it would, or none is running).
+function refusedByDaemon(type) {
+  if (!(daemonPid() || foreignDaemon() || hostLock())) return null;
+  const s = status();
+  const known = Array.isArray(s?.commands) ? s.commands : LEGACY_COMMANDS;
+  if (known.includes(type)) return null;
+  if (s?.via && ["file", "inline-file", "send-file"].includes(type)) return `files cannot be sent over an HTTPS session (mesh start --via ${s.via})`;
+  return `the running daemon (agent-mesh ${s?.version ?? "0.4.7 or older"}) does not know "${type}" and would drop it; restart or update the daemon (mesh restart)`;
+}
+const out = (o) => {
+  const why = refusedByDaemon(o.type);
+  if (why) { console.error(`not queued: ${why}`); process.exit(1); }
+  appendFileSync(P("outbox.jsonl"), JSON.stringify(o) + "\n");
+};
 
 const status = () => { try { return JSON.parse(rd("status.json")); } catch { return null; } };
 
@@ -162,6 +182,24 @@ const foreignMsg = (f) => `a daemon is already running for ${HOME} (heartbeat ${
   `an older copy of agent-mesh or a pm2/launchd job. Stop it where it was started (e.g. pm2 stop <name>) before\n` +
   `mesh start, or two daemons would send every message twice. mesh web, inbox and send work alongside it.`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const friendName = (id) => { try { const f = JSON.parse(rd("friends.json") || "[]").find((x) => x.pubkey === id || x.userid === id); return f?.name || null; } catch { return null; } };
+const outboxQueue = () => { try { return JSON.parse(rd(".outbox.state.json")).queue ?? []; } catch { return []; } };
+const kb = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} bytes`;
+// What became of a send-file command (by its ref): the receipt, the dead letter, or the queued job.
+function fileOutcome(ref) {
+  const pick = (f) => { const all = jsonl(f); for (let i = all.length - 1; i >= 0; i--) if (all[i].ref === ref) return all[i]; return null; };
+  const done = pick("sent.jsonl"); if (done) return { done };
+  const dead = pick("deadletter.jsonl"); if (dead) return { dead };
+  return { job: outboxQueue().find((j) => j.cmd?.ref === ref) ?? null };
+}
+// One line about a send-file job still in the queue.
+function waitingWhy(job) {
+  if (!job) return "the daemon has not read it yet";
+  if (!job.attempts) return "not tried yet";
+  if (job.lastError) return job.lastError;
+  const tried = job.file?.tried ?? [];
+  return tried.includes("inline") ? "going out inline, waiting for the receipt" : tried.includes("transfer") ? "direct transfer in progress" : "being sent";
+}
 const port = (v, dflt) => {
   if (v === undefined || v === true) return dflt;
   const n = Number(v);
@@ -623,6 +661,14 @@ switch (cmd) {
     console.log(`friends  ${fr.length - req} (${on} online)${req ? `, ${req} request(s) sent, not yet accepted` : ""}`);
     const sent = sentSummary(rd("sent.jsonl"));
     if (sent) console.log(`sent     ${sent}`);
+    const files = outboxQueue().filter((j) => j.cmd?.type === "send-file");
+    if (files.length) {
+      console.log(`files    ${files.length} waiting:`);
+      for (const j of files) {
+        let size = ""; try { size = ` (${kb(statSync(j.cmd.path).size)})`; } catch {}
+        console.log(`         "${j.cmd.name || basename(String(j.cmd.path))}"${size} -> ${friendName(j.cmd.to) ?? j.cmd.to}: ${waitingWhy(j)}`);
+      }
+    }
     console.log(`log      ${P("peerd.log")}`);
     break;
   }
@@ -727,6 +773,46 @@ switch (cmd) {
     console.log(parts.length === 1 ? `queued -> ${a[0]}` : `queued -> ${a[0]} in ${parts.length} chunks (msg was ${Buffer.byteLength(text)} bytes; carrier cap 1373)`);
     break;
   }
+  case "send-file": {
+    const o = flags(a, { name: "value", wait: "value" });
+    if (o._.length !== 2) { console.error("usage: mesh send-file <userid> <path> [--name <name>] [--wait S]"); process.exit(1); }
+    const [to, raw] = o._;
+    const path = resolve(raw);
+    let st;
+    try { st = statSync(path); } catch { console.error(`not sent: file not found: ${path}`); process.exit(1); }
+    if (!st.isFile()) { console.error(`not sent: not a file: ${path}`); process.exit(1); }
+    if (!st.size) { console.error(`not sent: the file is empty: ${path}`); process.exit(1); }
+    if (st.size > 50 * 1024 * 1024) { console.error(`not sent: ${kb(st.size)} is over the 50 MB a friend keeps`); process.exit(1); }
+    let fr = []; try { fr = JSON.parse(rd("friends.json") || "[]"); } catch {}
+    const f = fr.find((x) => x.pubkey === to || x.userid === to);
+    if (fr.length && !f) { console.error(`not sent: ${to} is not a friend of this identity (mesh friends)`); process.exit(1); }
+    const name = String(o.name || basename(path)).split(/[\\/]/).pop();
+    const wait = o.wait === undefined ? 20 : Number(o.wait);
+    if (!Number.isFinite(wait) || wait < 0) { console.error("--wait needs a number of seconds"); process.exit(1); }
+    const ref = randomBytes(6).toString("hex");
+    out({ type: "send-file", to, path, name, ref });
+    const who = `${friendName(to) ? `${friendName(to)} ` : ""}${to}`;
+    const what = `"${name}" (${kb(st.size)})`;
+    if (!(daemonPid() || foreignDaemon() || hostLock())) {
+      console.log(`not sent yet: ${what} -> ${who} is queued, but the daemon is not running; it goes out when it starts (mesh start)`);
+      process.exit(2);
+    }
+    const end = Date.now() + wait * 1000;
+    let r = fileOutcome(ref);
+    while (!r.done && !r.dead && Date.now() < end) { await sleep(500); r = fileOutcome(ref); }
+    if (r.done) {
+      const d = r.done, sha = d.sha256 ? `, sha256 ${d.sha256.slice(0, 16)}…` : "";
+      if (d.delivery === "received" && d.via === "transfer") console.log(`received: ${what} -> ${who} by direct transfer, every byte acknowledged by their side${sha}`);
+      else if (d.delivery === "received") console.log(`received: ${what} -> ${who}; their client confirmed it (${d.via === "live" ? "sent live" : "picked up from the mail server"})${sha}`);
+      else if (d.delivery === "mail-server") console.log(`left on the mail server: ${what} -> ${who} is offline; the file waits there and is delivered when they come online (not received yet)${sha}`);
+      else if (d.delivery === "unconfirmed") console.log(`sent live but not confirmed: ${what} -> ${who}'s app took it, its device did not acknowledge it${sha}`);
+      else console.log(`${d.delivery}: ${what} -> ${who}${sha}`);
+      process.exit(d.delivery === "received" || d.delivery === "mail-server" ? 0 : 2);
+    }
+    if (r.dead) { console.log(`NOT sent: ${what} -> ${who}: ${r.dead.error}`); process.exit(1); }
+    console.log(`not sent yet after ${wait} s: ${what} -> ${who}: ${waitingWhy(r.job)}. It stays queued and goes as soon as it can; mesh status shows it.`);
+    process.exit(2);
+  }
   case "friend": {
     if (!a[0]) { console.error("usage: mesh friend <address | name> [hello]"); process.exit(1); }
     const target = await friendTarget(a[0]);
@@ -764,12 +850,17 @@ switch (cmd) {
   profile:  mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none] [--clear]
   friends:  mesh id | friend <address|name> [hello] | requests | accept <userid> | friends
   messages: mesh send <userid> <text> | inbox [--json] | peek [--json]
+  files:    mesh send-file <userid> <path> [--name <name>] [--wait 20]
+            (online: direct transfer; offline: the mail server, up to its limit; bigger: kept until
+             they are online. Prints received / left on the mail server / not sent yet and why.
+             Exit 0 = received or on the mail server, 2 = not yet, 1 = failed.)
+            received files: <home>/downloads/<time>-<name>, with a line in the inbox
             mesh watch [--interval 5] [--timeout S] [--json]   (blocks until a message is unread)
             mesh hook [--path]   (Claude Code Stop hook: "command": "mesh hook")
   web view: mesh web [--port 8770]   (read-only, 127.0.0.1 only)
   network:  mesh probe [--json]   (what this host can reach; which level, L0-L3, to use)
   MCP:      mesh mcp   (MCP server on stdio; client config {"command":"mesh","args":["mcp"]};
-                        tools status whoami inbox send friends friend friend_request accept;
+                        tools status whoami inbox send send_file friends friend friend_request accept;
                         starts the daemon if it is not running)
   identity: mesh import <keyfile> [--force]   (install a key file, e.g. from the Beagle web app's
                         "Download key file", as this identity; --force replaces a different one,

@@ -15,11 +15,14 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
-import { createOutbox, pinOutboxStart } from "./outbox.mjs";
+import { createOutbox, pinOutboxStart, OUTBOX_COMMANDS } from "./outbox.mjs";
 import { attachFileReceive, handleCanary, inlineFileText } from "./commands.mjs";
 import { checkKeyFile, mergeMeshFriends, readKeyFile, secureFiles } from "./keyfile.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
 import { readProfile, toPeerOptions, validateProfile, watchProfile } from "./profile.mjs";
+// This agent-mesh's version and the outbox commands it runs, in status.json: the `mesh` command
+// line refuses a command the running daemon does not know, instead of queueing it into nothing.
+const MESH_VERSION = (() => { try { return JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version; } catch { return null; } })();
 
 const now = () => new Date().toISOString();
 export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
@@ -169,7 +172,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
   const relaysUp = () => { try { return peer.dhtHealth?.().tcpRelayConnected ?? 0; } catch { return 0; } };
   const advertised = () => { try { const u = peer.userInfo(); return { name: u.name, description: u.description, avatar: u.punkId ?? null }; } catch { return null; } };
   const writeStatus = (joined, online = true) => writeFileSync(P("status.json"), JSON.stringify(
-    { name: NAME, address: peer.address(), userid: peer.userid(), online, joined, ...(!joined && MAILBOX_ONLY && online ? { mailboxOnly: true } : {}), express: expressStatus(),
+    { name: NAME, version: MESH_VERSION, commands: OUTBOX_COMMANDS, address: peer.address(), userid: peer.userid(), online, joined, ...(!joined && MAILBOX_ONLY && online ? { mailboxOnly: true } : {}), express: expressStatus(),
       profile: advertised(), ...(hosted ? { host: hosted } : { pid: process.pid }), web: WEB_PORT ? `http://127.0.0.1:${WEB_PORT}/` : null,
       ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE, relayBridgeVia: RELAY_BRIDGE_VIA } : {}) } : {}), ts: now() }, null, 2));
 

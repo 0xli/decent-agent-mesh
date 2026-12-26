@@ -211,10 +211,10 @@ test("received files: a hostile name stays inside downloads/, and nothing is ove
       "2026-12-21T00-00-00-000Z-passwd-2",
       "2026-12-21T00-00-00-000Z-hidden",
       "2026-12-21T00-00-00-000Z-file",
-      "2026-12-21T00-00-00-000Z-a_b_c_.txt",
+      "2026-12-21T00-00-00-000Z-a b_c_.txt",
     ]);
   } finally { Date.prototype.toISOString = iso; }
-  assert.equal(safeFileName("x".repeat(200) + ".m4a").length, 80);
+  assert.equal(safeFileName("x".repeat(300) + ".m4a"), "x".repeat(196) + ".m4a");
 });
 
 test("received files: a non-friend's file or a file over 50 MiB is not kept", () => {

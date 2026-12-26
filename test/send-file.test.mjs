@@ -1,0 +1,304 @@
+// `mesh send-file`: the outbox job (files-send.mjs), the receiver's copy check (commands.mjs)
+// and the command line. A peer double, no network. Run: npm test
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createOutbox as create, OUTBOX_COMMANDS } from "../outbox.mjs";
+import { inlineEnvelope, MAIL_HARD_MAX } from "../files-send.mjs";
+import { safeFileName, saveIncomingFile } from "../commands.mjs";
+
+const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
+const live = [], dirs = [];
+const createOutbox = (o) => { const ob = create(o); live.push(ob); return ob; };
+afterEach(() => { for (const ob of live.splice(0)) ob.stop(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(cond, ms = 4000, what = "condition") {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await cond()) return; await sleep(10); }
+  throw new Error(`timed out waiting for ${what}`);
+}
+const jsonl = (f) => existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const sha = (b) => createHash("sha256").update(b).digest("hex");
+function home() {
+  const dir = mkdtempSync(join(tmpdir(), "mesh-sendfile-"));
+  dirs.push(dir);
+  const file = (name, content) => { const p = join(dir, name); writeFileSync(p, content); return p; };
+  const put = (...cmds) => { for (const c of cmds) appendFileSync(join(dir, "outbox.jsonl"), JSON.stringify(c) + "\n"); };
+  return { dir, file, put, sent: () => jsonl(join(dir, "sent.jsonl")), dead: () => jsonl(join(dir, "deadletter.jsonl")),
+    state: () => JSON.parse(readFileSync(join(dir, ".outbox.state.json"), "utf8")) };
+}
+const B = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"; // a JS peer (agent-mesh)
+const N = "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"; // a Beagle phone app
+const fast = { tickMs: 20, retryBaseMs: 100, retryMaxMs: 400, sendFile: { inlineAckMs: 50 } };
+
+// A peer double. transfer(): what our direct transfer does ("complete", a cancel reason, or null
+// for no slot); inline(): what sendTextUntilAck does. Both are called once per attempt.
+function fakePeer({ friends, transfer = () => "complete", inline = async () => ({ delivery: "offline" }) } = {}) {
+  const calls = [], on = {};
+  const fr = friends ?? [{ pubkey: B, userid: B, status: "online", protoVersion: 2 }];
+  return {
+    calls, fr,
+    friends: () => fr.map((f) => ({ ...f })),
+    isNativeFriend: (id) => id === N,
+    onFileProgress: (cb) => { on.progress = cb; },
+    onFileComplete: (cb) => { on.complete = cb; },
+    onFileCancel: (cb) => { on.cancel = cb; },
+    sendFile(to, data, o) {
+      const what = transfer();
+      calls.push({ fn: "transfer", to, name: o.name, fileId: o.fileId, bytes: data.length });
+      if (what === null) return null;
+      setTimeout(() => {
+        on.progress?.({ friendId: to, fileId: o.fileId, received: Math.floor(data.length / 2), total: data.length, sending: true });
+        if (what === "complete") on.complete?.({ friendId: to, fileId: o.fileId, name: o.name, size: data.length, sending: true });
+        else on.cancel?.({ friendId: to, fileId: o.fileId, sending: true, reason: what });
+      }, 5);
+      return o.fileId;
+    },
+    async sendTextUntilAck(to, text, o) { calls.push({ fn: "inline", to, text, deliveryId: o?.deliveryId }); return inline(to, text, o); },
+    async sendInlineFile(to, o) { calls.push({ fn: "native-inline", to, name: o.name }); return { delivery: "acked" }; },
+    sendText: async () => ({ delivery: "acked" }),
+  };
+}
+
+test("send-file is an outbox command, and the daemon says so in status.json", () => {
+  assert.ok(OUTBOX_COMMANDS.includes("send-file"));
+  const node = readFileSync(new URL("../node.mjs", import.meta.url), "utf8");
+  assert.match(node, /commands: OUTBOX_COMMANDS/);
+  assert.match(node, /version: MESH_VERSION/);
+});
+
+test("friend online: a direct transfer; received when every byte is acknowledged; nothing inline", async () => {
+  const h = home(), peer = fakePeer();
+  const p = h.file("会议纪要 2026.md", "# notes\n".repeat(2000));
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: p, name: "会议纪要 2026.md", ref: "r1" });
+  await until(() => h.sent().length === 1, 4000, "receipt");
+  const [r] = h.sent();
+  assert.equal(r.delivery, "received"); assert.equal(r.via, "transfer"); assert.equal(r.ref, "r1");
+  assert.equal(r.name, "会议纪要 2026.md"); assert.equal(r.bytes, 16000); assert.equal(r.sha256, sha(readFileSync(p)));
+  assert.deepEqual(r.tried, ["transfer"]);
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["transfer"]);
+  assert.equal(peer.calls[0].fileId, r.sha256, "the transfer is keyed by the file's sha256, so a re-offer resumes");
+});
+
+test("friend offline: inline through the mail server; the envelope is peer.sendInlineFile's, byte for byte", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }] });
+  const p = h.file("a.txt", "hello file");
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: p, ref: "r2" });
+  await until(() => h.sent().length === 1);
+  const [r] = h.sent();
+  assert.equal(r.delivery, "mail-server"); assert.equal(r.via, "mail-server");
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["inline"]);
+  assert.equal(peer.calls[0].text, JSON.stringify({ data: Buffer.from("hello file").toString("base64"), fileExtension: ".txt", fileName: "a", type: "text" }));
+  assert.equal(inlineEnvelope("a.txt", Buffer.from("hello file")), peer.calls[0].text);
+});
+
+test("friend offline, its client picks it up at once (doorbell) and sends the receipt: received", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }], inline: async () => ({ delivery: "acked" }) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: h.file("x.bin", "x"), ref: "r3" });
+  await until(() => h.sent().length === 1);
+  assert.equal(h.sent()[0].delivery, "received"); assert.equal(h.sent()[0].via, "mail-server");
+});
+
+test("the transfer ends half way (friend gone): the same file goes inline once; one delivery id for every inline try", async () => {
+  let n = 0;
+  const h = home(), peer = fakePeer({ transfer: () => "peer-offline", inline: async () => { if (n++ === 0) throw new Error("express POST lens failed status=502"); return { delivery: "offline" }; } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: h.file("big.bin", Buffer.alloc(50_000, 7)), ref: "r4" });
+  await until(() => h.sent().length === 1, 5000);
+  const inl = peer.calls.filter((c) => c.fn === "inline");
+  assert.equal(inl.length, 2);
+  assert.equal(inl[0].deliveryId, inl[1].deliveryId, "a retry is the same message to the receiving SDK");
+  assert.deepEqual(h.sent()[0].tried, ["transfer", "inline"]);
+});
+
+test("over the mail server's limit, friend offline: kept, said why, and sent the moment the friend comes online", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }],
+    inline: async () => { throw new Error("express POST lens.beagle.chat:443 failed status=413"); } });
+  // A back-off far past the test: only the friend coming online can start the second attempt.
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("3mb.bin", Buffer.alloc(3_000_000, 1)), ref: "r5" });
+  await until(() => h.state().queue[0]?.lastError, 4000, "first attempt");
+  const job = h.state().queue[0];
+  assert.match(job.lastError, /over the mail server's limit .*kept until the friend is online/);
+  assert.equal(job.waitOnline, true);
+  await sleep(200);
+  assert.equal(peer.calls.length, 1, "no second post to a server that refused it");
+  peer.fr[0].status = "online";
+  await until(() => h.sent().length === 1, 4000, "receipt after the friend came online");
+  assert.equal(h.sent()[0].delivery, "received"); assert.equal(h.sent()[0].via, "transfer");
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["inline", "transfer"]);
+});
+
+test("past the mail server's hard cap nothing is posted at all", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }] });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("13mb.bin", Buffer.alloc(Math.ceil(MAIL_HARD_MAX * 3 / 4) + 10, 2)), ref: "r6" });
+  await until(() => h.state().queue[0]?.lastError, 4000);
+  assert.equal(peer.calls.length, 0);
+});
+
+test("a friend that is online and keeps refusing is not retried in a loop", async () => {
+  const h = home(), peer = fakePeer({ transfer: () => "no-response", inline: async () => { throw new Error("failed status=413"); } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 300, retryMaxMs: 300 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("f.bin", "data"), ref: "r7" });
+  await sleep(500);
+  assert.ok(peer.calls.filter((c) => c.fn === "transfer").length <= 3, `${peer.calls.length} calls`);
+});
+
+test("a Beagle phone app gets the inline file only (it cannot take a transfer)", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: N, status: "online" }] });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("p.png", "png"), ref: "r8" });
+  await until(() => h.sent().length === 1);
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["native-inline"]);
+  assert.equal(h.sent()[0].delivery, "received");
+});
+
+test("bad commands: dead letter with the ref, never retried", async () => {
+  const h = home(), peer = fakePeer();
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: join(h.dir, "nope"), ref: "d1" }, { type: "send-file", to: B, path: h.file("empty", ""), ref: "d2" },
+    { type: "send-file", to: "X".repeat(44), path: h.file("ok", "1"), ref: "d3" }, { type: "send-file", to: B, ref: "d4" });
+  await until(() => h.dead().length === 4);
+  assert.deepEqual(h.dead().map((d) => [d.ref, d.error.split(":")[0]]).sort(),
+    [["d1", "file not found"], ["d2", "file is empty"], ["d3", "Not a friend"], ["d4", "send-file has no path"]]);
+  assert.equal(peer.calls.length, 0);
+});
+
+test("texts to the same friend do not wait behind a file", async () => {
+  const h = home(), peer = fakePeer();
+  peer.sendFile = (to, data, o) => { peer.calls.push({ fn: "transfer" }); return o.fileId; }; // never ends
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: h.file("slow.bin", "x"), ref: "s1" }, { type: "send", to: B, text: "hi" });
+  await until(() => h.sent().some((r) => r.type === "send"), 3000, "the text");
+});
+
+// ---- receiving ------------------------------------------------------------------------------
+const rpeer = { friends: () => [{ pubkey: B, status: "online" }, { pubkey: N, status: "online" }] };
+
+test("receiver: the same file from the same friend twice (a transfer, then the mail server) is kept once", () => {
+  const h = home();
+  const data = Buffer.from("the 14 KB text".repeat(1000));
+  const p1 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "会议纪要.md", data, via: "transfer" });
+  const p2 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "会议纪要.md", data, via: "inline offline" });
+  assert.equal(p1, p2);
+  assert.equal(readdirSync(join(h.dir, "downloads")).length, 1);
+  assert.equal(jsonl(join(h.dir, "inbox.jsonl")).length, 1);
+  assert.match(p1, /会议纪要\.md$/);
+  // Another friend, or other bytes: a file of its own.
+  saveIncomingFile({ peer: rpeer, home: h.dir, from: N, name: "会议纪要.md", data, via: "transfer" });
+  saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "会议纪要.md", data: Buffer.from("v2"), via: "transfer" });
+  assert.equal(readdirSync(join(h.dir, "downloads")).length, 3);
+  // The kept copy deleted by the user: a new copy is kept again.
+  rmSync(p1);
+  const p3 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "会议纪要.md", data, via: "transfer" });
+  assert.ok(existsSync(p3));
+});
+
+test("file names: any script, spaces and emoji survive; no path parts, leading dots or control characters", () => {
+  assert.equal(safeFileName("会议纪要 2026.md"), "会议纪要 2026.md");
+  assert.equal(safeFileName("🐶 dog photo.PNG"), "🐶 dog photo.PNG");
+  assert.equal(safeFileName("👨‍👩‍👧 family.jpg"), "👨‍👩‍👧 family.jpg", "a joined emoji stays whole");
+  assert.equal(safeFileName("Отчёт март.pdf"), "Отчёт март.pdf");
+  assert.equal(safeFileName("../../etc/passwd"), "passwd");
+  assert.equal(safeFileName("C:\\Users\\x\\.ssh\\id"), "id");
+  assert.equal(safeFileName("...hidden"), "hidden");
+  assert.equal(safeFileName("a\u0000b\u0007c\u001b.txt"), "abc.txt");
+  assert.equal(safeFileName("invoice\u202Efdp.exe"), "invoicefdp.exe", "no right-to-left override");
+  assert.equal(safeFileName("a<b>c:d\"e|f?g*h.txt"), "a_b_c_d_e_f_g_h.txt");
+  assert.equal(safeFileName(" name . "), "name");
+  assert.equal(safeFileName(""), "file");
+  const long = safeFileName("中".repeat(200) + ".md");
+  assert.ok(Buffer.byteLength(long) <= 200 && long.endsWith(".md"));
+});
+
+// ---- command line -----------------------------------------------------------------------------
+const run = (dir, args) => spawnSync(process.execPath, [MESH, ...args], { env: { ...process.env, DECENT_PEER_HOME: dir }, encoding: "utf8" });
+function cliHome({ commands, version } = {}) {
+  const h = home();
+  writeFileSync(join(h.dir, "friends.json"), JSON.stringify([{ pubkey: B, userid: B, name: "Noor", status: "online" }]));
+  if (commands !== undefined) {
+    writeFileSync(join(h.dir, "peerd.pid"), String(process.pid)); // "running": this test process is alive
+    writeFileSync(join(h.dir, "status.json"), JSON.stringify({ online: true, ts: new Date().toISOString(), pid: process.pid,
+      ...(commands ? { commands } : {}), ...(version ? { version } : {}) }));
+  }
+  return h;
+}
+
+test("cli: a running daemon that does not know send-file -> refused, nothing queued", () => {
+  const h = cliHome({ commands: null });
+  const r = run(h.dir, ["send-file", B, h.file("n.md", "x")]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /not queued: the running daemon \(agent-mesh 0\.4\.7 or older\) does not know "send-file".*mesh restart/);
+  assert.equal(existsSync(join(h.dir, "outbox.jsonl")), false);
+});
+
+test("cli: no daemon running -> queued, and it says the file is not sent (exit 2)", () => {
+  const h = cliHome();
+  const r = run(h.dir, ["send-file", B, h.file("n.md", "x")]);
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /^not sent yet: "n\.md" \(1 bytes\) -> Noor .* the daemon is not running/);
+  const [cmd] = jsonl(join(h.dir, "outbox.jsonl"));
+  assert.equal(cmd.type, "send-file"); assert.equal(cmd.name, "n.md"); assert.match(cmd.ref, /^[0-9a-f]{12}$/);
+});
+
+test("cli: not a friend, a missing or empty file -> refused before anything is queued", () => {
+  const h = cliHome({ commands: OUTBOX_COMMANDS });
+  assert.match(run(h.dir, ["send-file", "Z".repeat(44), h.file("a", "1")]).stderr, /is not a friend/);
+  assert.match(run(h.dir, ["send-file", B, join(h.dir, "missing")]).stderr, /file not found/);
+  assert.match(run(h.dir, ["send-file", B, h.file("e", "")]).stderr, /empty/);
+  assert.equal(existsSync(join(h.dir, "outbox.jsonl")), false);
+});
+
+async function cliWith(h, args, answer) {
+  const p = spawn(process.execPath, [MESH, ...args], { env: { ...process.env, DECENT_PEER_HOME: h.dir } });
+  let stdout = ""; p.stdout.on("data", (d) => { stdout += d; });
+  const before = jsonl(join(h.dir, "outbox.jsonl")).length;
+  await until(() => jsonl(join(h.dir, "outbox.jsonl")).length > before, 4000, "the queued line");
+  const cmd = jsonl(join(h.dir, "outbox.jsonl")).at(-1);
+  answer(cmd);
+  const status = await new Promise((r) => p.on("exit", r));
+  return { status, stdout };
+}
+
+test("cli: waits for the result and says what is true", async () => {
+  const h = cliHome({ commands: OUTBOX_COMMANDS, version: "0.4.8" });
+  const f = h.file("会议纪要 2026.md", "x".repeat(14_000));
+  let r = await cliWith(h, ["send-file", B, f], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "received", via: "transfer", bytes: 14000, sha256: "ab".repeat(32) }) + "\n"));
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^received: "会议纪要 2026\.md" \(14 KB\) -> Noor B+ by direct transfer, every byte acknowledged/);
+  r = await cliWith(h, ["send-file", B, f], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "mail-server", via: "mail-server" }) + "\n"));
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^left on the mail server: .* is offline; the file waits there .* \(not received yet\)/);
+});
+
+test("cli: still waiting after --wait -> says why; mesh status lists it", async () => {
+  const h = cliHome({ commands: OUTBOX_COMMANDS });
+  const f = h.file("big.bin", "x".repeat(100));
+  const r = await cliWith(h, ["send-file", B, f, "--wait", "1"], (cmd) => writeFileSync(join(h.dir, ".outbox.state.json"), JSON.stringify({ cursor: 1,
+    queue: [{ line: 0, cmd, attempts: 1, lastError: "over the mail server's limit (100 bytes); kept until the friend is online for a direct transfer" }] })));
+  assert.equal(r.status, 2);
+  assert.match(r.stdout, /^not sent yet after 1 s: "big\.bin" .* over the mail server's limit .* mesh status shows it/);
+  const s = run(h.dir, ["status"]);
+  assert.match(s.stdout, /files {4}1 waiting:\n {9}"big\.bin" \(100 bytes\) -> Noor: over the mail server's limit/);
+});
+
+test("cli: a dead letter is reported as not sent (exit 1)", async () => {
+  const h = cliHome({ commands: OUTBOX_COMMANDS });
+  const r = await cliWith(h, ["send-file", B, h.file("x", "1")], (cmd) => appendFileSync(join(h.dir, "deadletter.jsonl"),
+    JSON.stringify({ ref: cmd.ref, error: "file not found: /x" }) + "\n"));
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^NOT sent: "x" \(1 bytes\) -> Noor B+: file not found/);
+});

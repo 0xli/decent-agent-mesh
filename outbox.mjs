@@ -25,6 +25,12 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { diagCommand, notifyCommand, sendFileCommand } from "./commands.mjs";
+import { sendFileAnyWay } from "./files-send.mjs";
+
+// The command types this outbox runs. The daemon writes them into status.json ("commands"), and
+// the `mesh` command line refuses a type the running daemon does not list (an older daemon put
+// an unknown type into deadletter.jsonl while the command line said "queued").
+export const OUTBOX_COMMANDS = ["send", "friend", "accept", "file", "inline-file", "send-file", "diag", "notify"];
 
 export const OUTBOX_DEFAULTS = {
   tickMs: 1500,
@@ -181,7 +187,8 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   const userOf = (cmd) => { try { return toUserid(String(cmd.to ?? "")); } catch { return String(cmd.to ?? ""); } };
   // A push banner and a diag snapshot never wait behind texts to the same friend (a backing-off
   // send to an offline friend would hold them), so they get their own lane.
-  const keyOf = (cmd) => cmd.type === "notify" ? `notify:${userOf(cmd)}` : cmd.type === "diag" ? "diag" : userOf(cmd);
+  // Files to a friend have their own lane too: a transfer can take minutes, and texts must not wait for it.
+  const keyOf = (cmd) => cmd.type === "notify" ? `notify:${userOf(cmd)}` : cmd.type === "send-file" ? `file:${userOf(cmd)}` : cmd.type === "diag" ? "diag" : userOf(cmd);
   const label = (job) => `line ${job.line} ${job.cmd.type} -> ${job.cmd.to}`;
 
   function deadLetter(entry, error) {
@@ -207,7 +214,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       try { cmd = JSON.parse(lines[line]); } catch { deadLetter({ line, raw: lines[line] }, "not valid JSON"); continue; }
       if (!cmd || typeof cmd !== "object") { deadLetter({ line, raw: lines[line] }, "not a command object"); continue; }
       const job = { line, cmd, key: keyOf(cmd), attempts: 0, firstAt: Date.now(), nextAt: 0 };
-      if (cmd.type === "send") job.deliveryId = newDeliveryId();
+      if (cmd.type === "send" || cmd.type === "send-file") job.deliveryId = newDeliveryId();
       state.queue.push(job);
       log(`QUEUED ${label(job)}`);
     }
@@ -230,6 +237,8 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       case "file":
       case "inline-file":
         return sendFileCommand({ peer, cmd, to: job.key, log });
+      case "send-file":
+        return sendFileAnyWay({ peer, cmd, job, to: userOf(cmd), hasExpress, cfg: cfg.sendFile, log });
       case "diag":
         return diagCommand({ peer, home, cmd, log });
       case "notify":
@@ -250,10 +259,14 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     job.lastAttemptAt = Date.now();
     log(`ATTEMPT ${job.attempts} ${label(job)}`);
     try {
-      const delivery = await execute(job);
+      const result = await execute(job);
+      // A text job returns the delivery; a send-file job {delivery, via, name, bytes, sha256, …}.
+      const { delivery, ...extra } = result && typeof result === "object" ? result : { delivery: result };
       drop(job);
-      const receipt = { ts: iso(), line: job.line, type: job.cmd.type, to: job.cmd.to, delivery, attempts: job.attempts };
+      const receipt = { ts: iso(), line: job.line, type: job.cmd.type, to: job.cmd.to, delivery, ...extra, attempts: job.attempts };
       if (job.deliveryId) receipt.deliveryId = job.deliveryId;
+      if (job.cmd.ref) receipt.ref = job.cmd.ref;
+      if (job.file?.tried?.length) receipt.tried = job.file.tried;
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
       const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
       log(`SENT ${label(job)} [${delivery}]${what}`);
@@ -262,14 +275,14 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       job.lastError = msg;
       if (e?.permanent || PERMANENT.test(msg)) {
         drop(job);
-        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts }, msg);
+        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}) }, msg);
       } else if (Date.now() - job.firstAt >= cfg.giveUpMs) {
         drop(job);
-        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts }, `gave up after ${job.attempts} attempts: ${msg}`);
+        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}) }, `gave up after ${job.attempts} attempts: ${msg}`);
       } else {
         const wait = backoff(job.attempts);
         job.nextAt = Date.now() + wait;
-        log(`RETRY ${label(job)} in ${(wait / 1000).toFixed(1)}s (attempt ${job.attempts} failed: ${msg})`);
+        log(`RETRY ${label(job)} in ${(wait / 1000).toFixed(1)}s${job.waitOnline ? " or when the friend comes online" : ""} (attempt ${job.attempts} failed: ${msg})`);
       }
     } finally {
       running.delete(job);
@@ -284,6 +297,12 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     for (const job of running) perKey.set(job.key, (perKey.get(job.key) ?? 0) + 1);
     let total = running.size;
     const held = new Set(); // recipients whose next line must wait this tick
+    // A file kept for a friend that was offline goes the moment the friend is online.
+    let onlineNow = null;
+    const isOnline = (key) => {
+      if (!onlineNow) { onlineNow = new Set(); try { for (const f of peer.friends()) if (f.status === "online") { onlineNow.add(f.pubkey); if (f.userid) onlineNow.add(f.userid); } } catch {} }
+      return onlineNow.has(key);
+    };
     for (const job of state.queue) {
       if (held.has(job.key)) continue;
       if (running.has(job)) {
@@ -294,7 +313,9 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
         continue;
       }
       held.add(job.key); // at most one new start per recipient per tick; a backing-off line holds the rest
-      if (job.nextAt > now || total >= cfg.maxParallel) continue;
+      const wake = job.waitOnline && !job.friendWasOnline && isOnline(userOf(job.cmd));
+      if ((job.nextAt > now && !wake) || total >= cfg.maxParallel) continue;
+      if (wake) log(`WAKE ${label(job)}: the friend is online`);
       total += 1;
       perKey.set(job.key, (perKey.get(job.key) ?? 0) + 1);
       void run(job);
@@ -306,6 +327,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     stop() { clearInterval(timer); timer = undefined; },
     tick,
     pending: () => state.queue.map((j) => ({ ...j })),
+    commands: OUTBOX_COMMANDS,
     running: () => [...running].map((j) => j.line),
   };
 }

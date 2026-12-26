@@ -20,8 +20,8 @@
 // zod, jose, cors and more for transports this server does not use. Stdio MCP is
 // one JSON object per line, and four methods (initialize, ping, tools/list,
 // tools/call) are all a tools-only server needs.
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { splitMessage } from "./split.mjs";
 
@@ -142,6 +142,41 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
         return { to, toName: nameOf(to), parts: parts.length, delivery: d };
       },
     },
+    send_file: {
+      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received (transfer complete, or the friend's client confirmed it), mail-server (stored there, not received yet), or waiting (still queued, with the reason). Received files land in the friend's downloads/ folder. Files up to 50 MB.",
+      write: true,
+      inputSchema: { type: "object", required: ["to", "path"], properties: {
+        to: { type: "string", description: "friend's userid" },
+        path: { type: "string", description: "absolute path of the file on this machine" },
+        name: { type: "string", description: "file name the friend sees (default: the file's own name)" } }, additionalProperties: false },
+      async run({ to, path, name }) {
+        if (!isUserid(to)) return { error: "`to` must be a userid (from `friends`)" };
+        if (!friendById(to)) return { error: "not a friend of this identity; send a friend request first (`friend`)" };
+        if (typeof path !== "string" || !isAbsolute(path)) return { error: "`path` must be an absolute path" };
+        let st; try { st = statSync(path); } catch { return { error: `file not found: ${path}` }; }
+        if (!st.isFile()) return { error: `not a file: ${path}` };
+        if (!st.size) return { error: "the file is empty" };
+        if (st.size > 50 * 1024 * 1024) return { error: "over 50 MB" };
+        const s = readJson("status.json", null);
+        if (Array.isArray(s?.commands) ? !s.commands.includes("send-file") : true) {
+          return { error: s?.via ? "files cannot be sent over an HTTPS session (mesh start --via)" : `the running daemon (agent-mesh ${s?.version ?? "0.4.7 or older"}) cannot send files this way; restart or update it (mesh restart)` };
+        }
+        const fileName = String(name || basename(path)).split(/[\\/]/).pop();
+        const [no] = await appendOutbox([{ type: "send-file", to, path, name: fileName }]);
+        const end = Date.now() + receiptWaitMs;
+        for (;;) {
+          const done = jsonl("sent.jsonl").find((r) => r.line === no);
+          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, via: done.via };
+          const dead = jsonl("deadletter.jsonl").find((r) => r.line === no);
+          if (dead) return { to, toName: nameOf(to), name: fileName, delivery: "failed", error: dead.error };
+          if (Date.now() >= end) {
+            const job = (readJson(".outbox.state.json", {}).queue ?? []).find((j) => j.line === no);
+            return { to, toName: nameOf(to), name: fileName, delivery: "waiting", why: job?.lastError ?? (job?.attempts ? "being sent" : "not tried yet") };
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      },
+    },
     friends: {
       description: "Friends of this identity (with online status, and whether they are on allow.txt, the daemon's auto-accept list), and pending friend requests to it.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -251,6 +286,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
   function summarize(name, args, out) {
     if (out?.error) return `error=${out.error}`;
     if (name === "send") return `to=${String(args.to).slice(0, 8)} parts=${out.parts} delivery=${out.delivery?.join(",")}`;
+    if (name === "send_file") return `to=${String(args.to).slice(0, 8)} bytes=${out.bytes ?? "?"} delivery=${out.delivery}${out.via ? ` via=${out.via}` : ""}`;
     if (name === "inbox") return `shown=${out.messages?.length} cursor=${out.cursor}`;
     if (name === "friend" || name === "friend_request") return `to=${String(args.address || args.to || "").slice(0, 8)} result=${out.result}`;
     if (name === "accept") return `userid=${String(args.userid).slice(0, 8)} result=${out.result}`;

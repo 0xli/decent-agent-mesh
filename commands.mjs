@@ -12,7 +12,8 @@
 //
 // All of it uses @decentnetwork/peer calls that exist already: no new packet, no wire change,
 // no friend-rule change.
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 
 export const FILE_MAX = 50 * 1024 * 1024;
@@ -26,9 +27,28 @@ const permanent = (message) => Object.assign(new Error(message), { permanent: tr
 export const isFriend = (peer, id) =>
   peer.friends().some((f) => (f.pubkey === id || f.userid === id) && f.status !== "requested");
 
-/** The last path part only, letters/digits/_ . - kept, no leading dots, at most 80 characters. */
-export const safeFileName = (n) =>
-  (String(n ?? "").split(/[\\/]/).pop().replace(/[^\w.\-]+/g, "_").replace(/^\.+/, "") || "file").slice(-80);
+// Control characters (C0, DEL, C1), bidi overrides and isolates, and the BOM: never in a name.
+const NAME_DROP = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const NAME_MAX_BYTES = 200; // UTF-8 bytes; with the time prefix still under the usual 255
+/**
+ * A received file's name, safe to write: the last path part only; any script, spaces and emoji
+ * kept (0.4.7 kept only \w, so "会议纪要.md" arrived as "_.md"); control characters, bidi
+ * overrides and the BOM dropped; <>:"|?* (not allowed on Windows) become _; no leading dots or
+ * spaces, no trailing ones; at most 200 UTF-8 bytes, cut in the name and never in the extension.
+ */
+export const safeFileName = (n) => {
+  let s = String(n ?? "").normalize("NFC").split(/[\\/]/).pop();
+  s = s.replace(NAME_DROP, "").replace(/[<>:"|?*]/g, "_").replace(/\s+/g, " ").replace(/^[.\s]+/, "").replace(/[.\s]+$/, "");
+  if (!s) return "file";
+  if (Buffer.byteLength(s) > NAME_MAX_BYTES) {
+    const ext = extname(s);
+    const keepExt = ext && Buffer.byteLength(ext) <= 24 ? ext : "";
+    const stem = [...s.slice(0, s.length - keepExt.length)];
+    while (stem.length && Buffer.byteLength(stem.join("") + keepExt) > NAME_MAX_BYTES) stem.pop();
+    s = (stem.join("").replace(/[.\s]+$/, "") || "file") + keepExt;
+  }
+  return s;
+};
 
 export const fileKind = (name, type) => {
   const t = String(type ?? "").toLowerCase(), e = extname(String(name ?? "")).toLowerCase();
@@ -61,12 +81,39 @@ export function saveIncomingFile({ peer, home, from, name, data, type, via, log 
   if (!from || !data) return null;
   if (!isFriend(peer, from)) { log(`FILE from non-friend ${from} ignored (${safeFileName(name)})`); return null; }
   if (data.length > FILE_MAX) { log(`FILE from ${from} too large (${data.length} bytes) — not kept`); return null; }
+  // The same file from the same friend again (a sender that tried a transfer and then the mail
+  // server, or a re-sent offline copy): kept once.
+  const sha = createHash("sha256").update(data).digest("hex");
+  const kept = keptBefore(home, from, sha);
+  if (kept) { log(`RECV-FILE ${from}: ${safeFileName(name)} ${data.length} bytes (${via}) is a copy of ${kept}; not kept again`); return kept; }
   const { path, text, safe, kind } = keepFile({ home, name, data, type });
+  rememberKept(home, from, sha, path);
   appendFileSync(join(home, "inbox.jsonl"), JSON.stringify({ ts: now(), from, text, file: path }) + "\n");
   log(`RECV-FILE ${from}: ${safe} ${kind} ${data.length} bytes (${via}) -> ${path}`);
   return path;
 }
 
+// Files kept from friends in the last week, by sender and sha256: <home>/.files.kept.json
+// {"<from>:<sha256>": {"at": ms, "path": "<path>"}}. Bounded; written atomically.
+const KEPT = ".files.kept.json", KEPT_MS = 7 * 24 * 3600_000, KEPT_MAX = 2000;
+function readKept(home) {
+  try { const o = JSON.parse(readFileSync(join(home, KEPT), "utf8")); return o && typeof o === "object" ? o : {}; } catch { return {}; }
+}
+function keptBefore(home, from, sha) {
+  const e = readKept(home)[`${from}:${sha}`];
+  return e && Date.now() - e.at < KEPT_MS && existsSync(e.path) ? e.path : null;
+}
+function rememberKept(home, from, sha, path) {
+  try {
+    const now = Date.now();
+    const all = Object.entries(readKept(home)).filter(([, e]) => e && now - e.at < KEPT_MS).sort((a, b) => a[1].at - b[1].at);
+    const o = Object.fromEntries(all.slice(-(KEPT_MAX - 1)));
+    o[`${from}:${sha}`] = { at: now, path };
+    const f = join(home, KEPT), tmp = `${f}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(o), { mode: 0o600 });
+    renameSync(tmp, f);
+  } catch { /* the file is kept; only the copy check for it is lost */ }
+}
 // Write data to <home>/downloads/<time>-<safe name>; returns the path and the inbox text
 // "[kind] name (N bytes) saved to <path>".
 function keepFile({ home, name, data, type }) {

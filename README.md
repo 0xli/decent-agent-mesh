@@ -50,6 +50,7 @@ seconds after the accept), then message either way:
 
 ```bash
 mesh send <peer-userid> "hello from this machine"
+mesh send-file <peer-userid> ./notes.md   # a file, online or offline; prints what became of it
 mesh inbox    # read unread, mark read   (--json for scripts)
 mesh peek     # read without marking read (--json)
 mesh watch    # block until a message arrives
@@ -93,8 +94,8 @@ CORS headers, and never reads or serves the key file (`peer.save`).
 
 `mesh mcp` is an MCP server on stdio for this machine's identity. Any MCP client
 (Claude Code, Claude Desktop, Codex, Cursor) can then use the mesh as tools:
-`status`, `whoami`, `inbox`, `send`, `friends`, `friend`, `friend_request` and
-`accept`, the same tools, arguments and results as the hosted server at
+`status`, `whoami`, `inbox`, `send`, `send_file`, `friends`, `friend`,
+`friend_request` and `accept`, the same tools, arguments and results as the hosted server at
 mcp.beagle.chat. The difference is where the key lives: here it stays in this
 machine's `peer.save`, and the local daemon does the sending and receiving (over
 UDP, TCP or the HTTPS relay bridge, whatever this host allows). The server starts
@@ -242,6 +243,28 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   restarts, so the receiving SDK shows a re-sent copy once.
 - Treat `outbox.jsonl` as append-only while the daemon runs. Run one daemon per
   identity.
+- **Files: `mesh send-file <userid> <path> [--name <name>] [--wait S]`** (0.4.8) writes
+  `{"type":"send-file","to","path","name","ref"}` and waits for its result (default
+  20 s). One command for every state the friend is in:
+  - friend online (a JS peer): a direct transfer, keyed by the file's sha256 so a
+    re-offer resumes. Done when the friend has acknowledged every byte.
+  - friend offline, or the transfer ended without finishing: the inline file envelope
+    (the one `peer.sendInlineFile` sends) through the mail server, up to its limit
+    (5 MiB, 16 MiB for Plus senders, less the base64 growth). The friend's doorbell
+    tells it at once. Every inline try of one file carries the same delivery id, so a
+    receiving SDK shows it once. A Beagle phone app always gets the inline file.
+  - over the mail server's limit and the friend offline: the file stays queued and
+    goes by direct transfer the moment the friend is online.
+  The command prints `received` (transfer complete, or the friend's client sent its
+  receipt), `left on the mail server` (not received yet), `not sent yet: <why>` (exit
+  2; `mesh status` lists files still waiting) or `NOT sent: <why>` (exit 1).
+  `sent.jsonl` gets the final result: `delivery` (`received`, `mail-server` or
+  `unconfirmed`), `via` (`transfer`, `live`, `mail-server`), `name`, `bytes`,
+  `sha256`, `tried`, `ref`. The command line refuses a command the running daemon
+  does not list in `status.json` (`commands`, from 0.4.8 on): an older daemon put
+  such a line into `deadletter.jsonl` while the command said "queued". An agent-mesh
+  before 0.4.5 has no file receiving at all: its SDK confirms an inline file and
+  then drops it, so "received" from such a friend is not true.
 - **Other outbox commands** (0.4.5; the same lines the old skill copy of peerd took):
   - `{"type":"file","to":"<userid>","path":"/abs/file","name":"optional"}` sends a
     file. A Beagle phone app gets it inline, because that is the only file path it
@@ -258,8 +281,12 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
 - **Files friends send** (inline from the phone apps, or transfers from JS peers, at
   most 50 MiB, from friends only) are saved to `downloads/<time>-<name>`. Each also
   gets an inbox line `{ts, from, text: "[audio] name (N bytes) saved to <path>", file}`.
-  A name is reduced to its last part, with only letters, digits, `_`, `.` and `-`,
-  and an existing file is never replaced.
+  A name is reduced to its last part. Any script, spaces and emoji are kept (0.4.8;
+  before, only letters, digits, `_`, `.` and `-`, so "会议纪要.md" arrived as "_.md");
+  control characters, right-to-left overrides and `<>:"|?*` are not, nor leading dots,
+  and it is cut to 200 bytes keeping its extension. An existing file is never
+  replaced. The same file (sha256) from the same friend within a week is kept once
+  (0.4.8): a sender that tried a transfer and then the mail server leaves one file.
 - **A picture a Beagle group relays as text** (0.4.6), `Name: {"fileName":…,"data":"<base64>","type":"image"}`,
   is saved the same way. Its inbox line keeps `from` and `via`, with
   `text: "Name: [image] name (N bytes) saved to <path>"` and `file`. If the data is not

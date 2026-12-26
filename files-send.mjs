@@ -1,0 +1,182 @@
+// files-send.mjs — `mesh send-file`: one file to one friend, whatever state the friend is in.
+//
+//   outbox command  {"type":"send-file","to":"<userid>","path":"/abs/file","name":"optional","ref":"optional"}
+//                   (the same line the unmerged agent-mesh-files branch wrote; it now does something)
+//
+// The way is chosen here, not by the agent:
+//   1. friend online, a JS peer  -> direct transfer (the toxcore file channel). Done = the SDK's
+//      file-complete for our send, i.e. the friend acknowledged every byte.
+//   2. friend offline, or the transfer ended without completing -> the inline file envelope
+//      ({data, fileExtension, fileName, type}, byte for byte what peer.sendInlineFile sends) as a
+//      text with a delivery id that is fixed for this job. Online it goes live; offline it is
+//      stored on the mail server (Express), and the friend's doorbell tells it at once. A receipt
+//      (the friend's text ACK) within inlineAckMs = received; otherwise it is on the mail server.
+//   3. over the mail server's limit (it answers 413, or the envelope is past the hard 16 MiB) and
+//      the friend not online -> the job stays queued and is run again as soon as the friend is
+//      online (outbox.mjs), for a direct transfer.
+//   A Beagle phone app (native friend) cannot take a transfer: inline only (peer.sendInlineFile).
+//
+// One file, not two: every inline attempt of a job carries the same delivery id, so a receiving
+// SDK shows it once however often it went out (live and mail server). A transfer followed by an
+// inline copy is dropped by the receiver as a copy of a file it already kept (sha256 per sender,
+// commands.mjs, agent-mesh 0.4.8+).
+//
+// Uses @decentnetwork/peer calls that exist already: no new packet, no wire change, no
+// friend-rule change.
+import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { basename } from "node:path";
+import { FILE_MAX, isFriend } from "./commands.mjs";
+
+export const SEND_FILE_DEFAULTS = {
+  transferMaxMs: 30 * 60_000, // safety cap only: the SDK ends a stalled transfer itself after 60 s
+  inlineAckMs: 15_000,        // after the inline file went out (live or mail server), wait this long for the receipt
+};
+// The mail server never takes a message over 16 MiB - 4 KiB of plaintext (express offline_limits
+// HARD_PLUS_MAX); free senders get 5 MiB. Past the hard cap nothing is posted at all.
+export const MAIL_HARD_MAX = 16 * 1024 * 1024 - 4 * 1024;
+
+const permanent = (message) => Object.assign(new Error(message), { permanent: true });
+const sha256 = (b) => createHash("sha256").update(b).digest("hex");
+const tooLarge = (e) => /status=413|too large/i.test(String(e?.message ?? e));
+
+/** The type the inline envelope carries, as peer's inlineFileTypeFor(name). */
+export function inlineFileType(name) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".bmp"].includes(ext)) return "image";
+  if ([".m4a", ".mp3", ".aac", ".wav", ".ogg"].includes(ext)) return "audio";
+  if ([".txt", ".md", ".log"].includes(ext)) return "text";
+  return "unknown";
+}
+
+/** The inline file envelope exactly as peer.sendInlineFile builds it (keys in this order). */
+export function inlineEnvelope(name, data, type = inlineFileType(name)) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  return JSON.stringify({ data: Buffer.from(data).toString("base64"), fileExtension: ext, fileName: base, type });
+}
+
+// One listener set per peer: our sends' file-complete / file-cancel, by friend and fileId.
+const watchers = new WeakMap();
+function transfers(peer) {
+  let w = watchers.get(peer);
+  if (w) return w;
+  const waiting = new Map();
+  const k = (friend, id) => `${friend}:${id}`;
+  peer.onFileProgress?.((p) => { if (p?.sending) { const x = waiting.get(k(p.friendId, p.fileId)); if (x) x.acked = p.received; } });
+  peer.onFileComplete?.((p) => { if (p?.sending) waiting.get(k(p.friendId, p.fileId))?.done({ ok: true }); });
+  peer.onFileCancel?.((p) => {
+    if (p?.sending) waiting.get(k(p.friendId, p.fileId))?.done({ ok: false, reason: p.reason ?? "the friend cancelled it", error: p.error });
+  });
+  w = {
+    wait(friend, fileId, ms) {
+      return new Promise((resolve) => {
+        const key = k(friend, fileId);
+        const entry = { acked: 0 };
+        const timer = setTimeout(() => entry.done({ ok: false, reason: `no end after ${Math.round(ms / 1000)} s` }), ms);
+        timer.unref?.();
+        entry.done = (r) => { clearTimeout(timer); waiting.delete(key); resolve({ ...r, acked: entry.acked }); };
+        waiting.set(key, entry);
+      });
+    },
+  };
+  watchers.set(peer, w);
+  return w;
+}
+
+/**
+ * Run one send-file job. Returns {delivery, via, name, bytes, sha256, ...}:
+ *   delivery "received"    via "transfer" (every byte acknowledged) or "live"/"mail-server"
+ *                          (the friend's client sent its receipt for the inline file)
+ *   delivery "mail-server" stored on the mail server, no receipt yet: delivered when the friend is back
+ *   delivery "unconfirmed" a Beagle phone app took it live but its device did not acknowledge it
+ * Throws to be retried (job.waitOnline set: retried as soon as the friend is online), or with
+ * .permanent never.
+ */
+export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, cfg: over = {}, log = () => {} }) {
+  const cfg = { ...SEND_FILE_DEFAULTS, ...over };
+  if (!cmd.path) throw permanent("send-file has no path");
+  let st;
+  try { st = statSync(cmd.path); } catch { throw permanent(`file not found: ${cmd.path}`); }
+  if (!st.isFile()) throw permanent(`not a file: ${cmd.path}`);
+  if (st.size === 0) throw permanent(`file is empty: ${cmd.path}`);
+  if (st.size > FILE_MAX) throw permanent(`file too large (${st.size} bytes, max ${FILE_MAX})`);
+  const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
+  if (!f) throw permanent(`Not a friend: ${to}`);
+  if (f.status === "requested" || !isFriend(peer, f.pubkey)) throw new Error("waiting for the friend to accept the request");
+  const id = f.pubkey;
+  const data = new Uint8Array(readFileSync(cmd.path));
+  const name = String(cmd.name || basename(cmd.path)).split(/[\\/]/).pop() || "file";
+  const sha = sha256(data);
+  // What this job has tried so far; kept in the outbox state across retries and restarts.
+  if (!job.file || job.file.sha256 !== sha) job.file = { sha256: sha, tried: [] };
+  const state = job.file;
+  const base = { name, bytes: data.length, sha256: sha };
+  // The inline copies of this content share one id (a changed file gets a new one).
+  const deliveryId = `${job.deliveryId ?? "f"}-${sha.slice(0, 12)}`;
+  const note = (what) => { if (!state.tried.includes(what)) state.tried.push(what); };
+  job.waitOnline = false;
+
+  const native = typeof peer.isNativeFriend === "function" && peer.isNativeFriend(id);
+  const online = f.status === "online";
+  // The outbox runs a waiting job at once only when the friend comes online after this attempt
+  // found it offline; a friend that is online and still refuses is retried with the usual back-off.
+  job.friendWasOnline = online;
+
+  // 1. Direct transfer.
+  if (!native && online && typeof peer.sendFile === "function") {
+    let fileId = null;
+    try { fileId = peer.sendFile(id, data, { name, fileId: sha }); }
+    catch (e) { state.transfer = { reason: e?.message ?? String(e) }; }
+    if (fileId) {
+      note("transfer");
+      const t0 = Date.now();
+      log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
+      const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
+      if (r.ok) return { delivery: "received", via: "transfer", ...base, ms: Date.now() - t0 };
+      state.transfer = { reason: r.reason, acked: r.acked, ...(r.error ? { error: r.error } : {}) };
+      log(`SEND-FILE ${id}: ${name} transfer ended at ${r.acked}/${data.length} bytes (${r.reason})`);
+    } else if (!state.transfer) state.transfer = { reason: "no transfer slot (or the friend went offline)" };
+  }
+
+  // 2. Inline, live or on the mail server.
+  const envelope = inlineEnvelope(name, data);
+  const overHard = envelope.length > MAIL_HARD_MAX;
+  if (!state.overLimit && (hasExpress || online) && !(overHard && !online)) {
+    try {
+      if (native) {
+        if (typeof peer.sendInlineFile !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
+        note("inline");
+        const r = await peer.sendInlineFile(id, { name, data, fileType: inlineFileType(name) });
+        const d = r?.delivery;
+        if (d === "acked") return { delivery: "received", via: online ? "live" : "mail-server", ...base };
+        if (d === "offline") return { delivery: "mail-server", via: "mail-server", ...base };
+        return { delivery: "unconfirmed", via: "live", ...base };
+      }
+      if (typeof peer.sendTextUntilAck !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
+      note("inline");
+      log(`SEND-FILE ${id}: ${name} ${data.length} bytes inline (${envelope.length} encoded), ${online ? "live" : "mail server"}, id ${deliveryId}`);
+      const r = await peer.sendTextUntilAck(id, envelope, {
+        deliveryId,
+        timeoutMs: cfg.inlineAckMs + Math.ceil(envelope.length / 100),
+        retryIntervalMs: Math.max(cfg.inlineAckMs, Math.ceil(envelope.length / 100)),
+      });
+      if (r?.delivery === "acked") return { delivery: "received", via: online ? "live" : "mail-server", ...base };
+      return { delivery: "mail-server", via: "mail-server", ...base };
+    } catch (e) {
+      if (e?.permanent) throw e;
+      if (!tooLarge(e)) throw e; // network or server trouble: retried with back-off
+      state.overLimit = true;
+      log(`SEND-FILE ${id}: ${name} is over the mail server's limit (${e.message})`);
+    }
+  }
+  if (overHard) state.overLimit = true;
+
+  // 3. Nothing took it: wait for the friend to be online, then a direct transfer.
+  job.waitOnline = true;
+  const why = state.overLimit ? `over the mail server's limit (${data.length} bytes)`
+    : !hasExpress ? "no mail server configured" : state.transfer?.reason ?? "not sent";
+  throw new Error(`${why}; kept until the friend is online for a direct transfer`);
+}

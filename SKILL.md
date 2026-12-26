@@ -96,6 +96,23 @@ So `mesh` commands are instant and safe to run in any turn.
 ## Everyday use
 
 - `mesh send <peer-userid> "your message"` — queue a message (daemon sends it).
+- `mesh send-file <peer-userid> <path> [--name <name>]` — send a file (up to 50 MB),
+  whether the friend is online or not. Do not cut a file into messages or put it on
+  a file site: use this. The program picks the way: a direct transfer when the friend
+  is online; the mail server when it is offline or the transfer does not finish (up
+  to the server's limit; the friend's doorbell tells it at once); a file bigger than
+  that waits and goes the moment the friend is online. It waits up to 20 s
+  (`--wait <s>`) and prints what is true:
+  - `received: …` — the transfer finished (every byte acknowledged), or the friend's
+    client confirmed it;
+  - `left on the mail server: …` — stored for an offline friend, not received yet;
+  - `not sent yet …: <why>` — still queued (exit code 2); `mesh status` lists it;
+  - `NOT sent: <why>` (exit code 1), and `not queued: …` when the running daemon is
+    too old to send files (`mesh restart` after an update).
+  The same file is never kept twice by a receiver on 0.4.8 or later.
+- Files friends send you land in `<home>/downloads/<time>-<name>` (names keep any
+  script, spaces and emoji), each with a line in the inbox:
+  `[kind] name (N bytes) saved to <path>`.
 - `mesh inbox` — read unread messages and mark them read.
 - `mesh peek` — read without marking read.
 - `mesh inbox --json` / `mesh peek --json` — the same, as a JSON array of
@@ -127,8 +144,8 @@ client with `{"command": "mesh", "args": ["mcp"]}`:
 
 (Use the full path from `command -v mesh` if the client's PATH lacks it; add
 `DECENT_PEER_HOME` under `env` for another identity.) Tools: `status`, `whoami`,
-`inbox`, `send`, `friends`, `friend`, `friend_request` (address or beagles.eth
-name), `accept`: the same as the hosted server at mcp.beagle.chat, but the key
+`inbox`, `send`, `send_file`, `friends`, `friend`, `friend_request` (address or
+beagles.eth name), `accept`: the same as the hosted server at mcp.beagle.chat, but the key
 stays on this machine and the local daemon (started if not running) does the
 network I/O. `inbox` shares the unread mark with `mesh inbox` and `mesh hook`.
 The key is never returned or logged.
