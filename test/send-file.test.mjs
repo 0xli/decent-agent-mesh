@@ -302,3 +302,35 @@ test("cli: a dead letter is reported as not sent (exit 1)", async () => {
   assert.equal(r.status, 1);
   assert.match(r.stdout, /^NOT sent: "x" \(1 bytes\) -> Noor B+: file not found/);
 });
+
+// ---- mesh send: the friend is checked before anything is written ------------------------------
+test("cli: mesh send to a shortened or mistyped id -> refused at once (exit 1), closest friend named, nothing queued", () => {
+  const h = cliHome();
+  let r = run(h.dir, ["send", B.slice(0, 10), "hi"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /not queued: "B{10}" is not a friend of this identity\. Did you mean Noor B{44}\?/);
+  r = run(h.dir, ["send", B.slice(0, 40) + "CCCC", "hi"]);
+  assert.equal(r.status, 1); assert.match(r.stderr, /Did you mean Noor/);
+  r = run(h.dir, ["send", "Z".repeat(44), "hi"]);
+  assert.equal(r.status, 1); assert.doesNotMatch(r.stderr, /Did you mean/);
+  assert.equal(existsSync(join(h.dir, "outbox.jsonl")), false);
+  r = run(h.dir, ["send", "noor", "hi"]);
+  assert.equal(r.status, 0); assert.match(r.stdout, /^queued -> Noor B{44}/);
+  assert.equal(jsonl(join(h.dir, "outbox.jsonl"))[0].to, B);
+});
+
+test("cli: no friends at all -> refused; a friend that has not accepted -> refused", () => {
+  const h = home();
+  assert.match(run(h.dir, ["send", B, "hi"]).stderr, /has no friends yet/);
+  writeFileSync(join(h.dir, "friends.json"), JSON.stringify([{ pubkey: B, userid: B, status: "requested" }]));
+  assert.match(run(h.dir, ["send", B, "hi"]).stderr, /has not accepted the friend request yet/);
+  assert.equal(existsSync(join(h.dir, "outbox.jsonl")), false);
+});
+
+test("cli: mesh status shows today's dead letters in one line", () => {
+  const h = cliHome();
+  const now = new Date().toISOString();
+  appendFileSync(join(h.dir, "deadletter.jsonl"), [{ ts: now, error: "Not a friend: abc" }, { ts: now, error: "Not a friend: def" }, { ts: now, error: "file not found: /x" },
+    { ts: "2020-01-01T00:00:00Z", error: "Not a friend: old" }].map((x) => JSON.stringify(x)).join("\n") + "\n");
+  assert.match(run(h.dir, ["status"]).stdout, /\ndead {5}3 today, NOT sent: 2 Not a friend, 1 file not found \(deadletter\.jsonl\)/);
+});

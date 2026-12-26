@@ -96,9 +96,15 @@ So `mesh` commands are instant and safe to run in any turn.
 ## Everyday use
 
 - `mesh send <peer-userid> "your message"` — queue a message (daemon sends it).
+  The whole userid of a friend (or its address, or its exact name); anything else is
+  refused at once (exit code 1) with the closest friend named. `mesh status` shows
+  today's messages and files that were given up (`dead`).
 - `mesh send-file <peer-userid> <path> [--name <name>]` — send a file (up to 50 MB),
-  whether the friend is online or not. Do not cut a file into messages or put it on
-  a file site: use this. The program picks the way: a direct transfer when the friend
+  whether the friend is online or not. This is the only way to send a file. **If it
+  cannot be sent: stop, report it as a bug with the reason the command printed, and
+  wait for the fix.** Do not split the file into messages, do not use another file
+  service, do not copy it over ssh, and do not write an order into `outbox.jsonl` by
+  hand. The program picks the way: a direct transfer when the friend
   is online; the mail server when it is offline or the transfer does not finish (up
   to the server's limit; the friend's doorbell tells it at once); a file bigger than
   that waits and goes the moment the friend is online. It waits up to 20 s
