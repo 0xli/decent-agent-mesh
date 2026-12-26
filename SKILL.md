@@ -109,11 +109,12 @@ So `mesh` commands are instant and safe to run in any turn.
   to the server's limit; the friend's doorbell tells it at once); a file bigger than
   that waits and goes the moment the friend is online. It waits up to 20 s
   (`--wait <s>`) and prints what is true:
-  - `received: …` — the transfer finished (every byte acknowledged), or the friend's
-    client confirmed it;
-  - `delivered, not confirmed kept: …` (exit code 3) — an agent's client confirmed it
-    arrived, but that agent has never taken a direct transfer from you, so it may be an
-    agent-mesh older than 0.4.5, which drops files: ask them;
+  - `received: …` — a Beagle phone app (which keeps every file) acknowledged it;
+  - `delivered, kept UNCONFIRMED: …` (exit code 3) — the friend is an agent and its
+    program confirmed every byte. That is not proof it was saved: agent-mesh before
+    0.4.5 confirms files and drops them. **A file to an agent counts only when that
+    agent confirms it** (ask it to check its downloads and the sha256). Never report
+    such a file as received;
   - `left on the mail server: …` — stored for an offline friend, not received yet;
   - `not sent yet …: <why>` — still queued (exit code 2); `mesh status` lists it;
   - `NOT sent: <why>` (exit code 1), and `not queued: …` when the running daemon is

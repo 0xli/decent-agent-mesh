@@ -8,8 +8,8 @@ import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmS
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOutbox as create, OUTBOX_COMMANDS } from "../outbox.mjs";
-import { inlineEnvelope, MAIL_HARD_MAX } from "../files-send.mjs";
+import { createOutbox as create, OUTBOX_COMMANDS, fileSummary } from "../outbox.mjs";
+import { inlineEnvelope, keepsFiles, MAIL_HARD_MAX } from "../files-send.mjs";
 import { safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
@@ -73,14 +73,14 @@ test("send-file is an outbox command, and the daemon says so in status.json", ()
   assert.match(node, /version: MESH_VERSION/);
 });
 
-test("friend online: a direct transfer; received when every byte is acknowledged; nothing inline", async () => {
+test("friend online: a direct transfer; an agent that acknowledges every byte is 'delivered', kept unconfirmed; nothing inline", async () => {
   const h = home(), peer = fakePeer();
   const p = h.file("会议纪要 2026.md", "# notes\n".repeat(2000));
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
   h.put({ type: "send-file", to: B, path: p, name: "会议纪要 2026.md", ref: "r1" });
   await until(() => h.sent().length === 1, 4000, "receipt");
   const [r] = h.sent();
-  assert.equal(r.delivery, "received"); assert.equal(r.via, "transfer"); assert.equal(r.ref, "r1");
+  assert.equal(r.delivery, "delivered"); assert.equal(r.kept, "unconfirmed"); assert.equal(r.via, "transfer"); assert.equal(r.ref, "r1");
   assert.equal(r.name, "会议纪要 2026.md"); assert.equal(r.bytes, 16000); assert.equal(r.sha256, sha(readFileSync(p)));
   assert.deepEqual(r.tried, ["transfer"]);
   assert.deepEqual(peer.calls.map((c) => c.fn), ["transfer"]);
@@ -100,21 +100,28 @@ test("friend offline: inline through the mail server; the envelope is peer.sendI
   assert.equal(inlineEnvelope("a.txt", Buffer.from("hello file")), peer.calls[0].text);
 });
 
-test("friend offline, its client picks it up at once and sends the receipt: 'delivered' until it has taken a transfer, then 'received'", async () => {
-  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }], inline: async () => ({ delivery: "acked" }) });
+test("friend offline, its client picks it up at once and sends the receipt: an agent is 'delivered', a phone app 'received'", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2, platform: "linux", appVersion: "peer-0.1.197" }, { pubkey: N, status: "offline", platform: "ios", appVersion: "beagle-1.8.65" }], inline: async () => ({ delivery: "acked" }) });
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
   h.put({ type: "send-file", to: B, path: h.file("x.bin", "x"), ref: "r3" });
   await until(() => h.sent().length === 1);
   assert.equal(h.sent()[0].delivery, "delivered", "an agent-mesh before 0.4.5 confirms an inline file and drops it");
-  assert.equal(h.sent()[0].via, "mail-server");
-  peer.fr[0].status = "online";
-  h.put({ type: "send-file", to: B, path: h.file("t.bin", "t"), ref: "r3b" });
+  assert.equal(h.sent()[0].kept, "unconfirmed"); assert.equal(h.sent()[0].via, "mail-server");
+  h.put({ type: "send-file", to: N, path: h.file("y.png", "y"), ref: "r3b" });
   await until(() => h.sent().length === 2);
-  assert.equal(h.sent()[1].via, "transfer");
-  peer.fr[0].status = "offline";
-  h.put({ type: "send-file", to: B, path: h.file("y.bin", "y"), ref: "r3c" });
-  await until(() => h.sent().length === 3);
-  assert.equal(h.sent()[2].delivery, "received", "it has taken a transfer, so it keeps files");
+  assert.equal(h.sent()[1].delivery, "received"); assert.equal(h.sent()[1].kept, "yes");
+});
+
+test("row 9 of the live table (12-25), kept for good: an agent-mesh 0.4.4 receiver acknowledges a whole transfer and drops the file -> never 'received'", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "online", protoVersion: 2, platform: "darwin", appVersion: "peer-0.1.197" }] });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: h.file("old-0.4.4.md", "x".repeat(14_000)), ref: "row9" });
+  await until(() => h.sent().length === 1);
+  assert.equal(h.sent()[0].via, "transfer");
+  assert.notEqual(h.sent()[0].delivery, "received");
+  assert.equal(h.sent()[0].delivery, "delivered"); assert.equal(h.sent()[0].kept, "unconfirmed");
+  for (const platform of ["darwin", "linux", "win32", "js", "agent", undefined]) assert.equal(keepsFiles({ platform }), false, String(platform));
+  for (const platform of ["ios", "android", "iOS"]) assert.equal(keepsFiles({ platform }), true, platform);
 });
 
 test("the transfer ends half way (friend gone): the same file goes inline once; one delivery id for every inline try", async () => {
@@ -144,7 +151,7 @@ test("over the mail server's limit, friend offline: kept, said why, and sent the
   assert.equal(peer.calls.length, 1, "no second post to a server that refused it");
   peer.fr[0].status = "online";
   await until(() => h.sent().length === 1, 4000, "receipt after the friend came online");
-  assert.equal(h.sent()[0].delivery, "received"); assert.equal(h.sent()[0].via, "transfer");
+  assert.equal(h.sent()[0].delivery, "delivered"); assert.equal(h.sent()[0].via, "transfer");
   assert.deepEqual(peer.calls.map((c) => c.fn), ["inline", "transfer"]);
 });
 
@@ -165,7 +172,7 @@ test("a friend that is online and keeps refusing is not retried in a loop", asyn
 });
 
 test("a Beagle phone app gets the inline file only (it cannot take a transfer)", async () => {
-  const h = home(), peer = fakePeer({ friends: [{ pubkey: N, status: "online" }] });
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: N, status: "online", platform: "android" }] });
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
   h.put({ type: "send-file", to: N, path: h.file("p.png", "png"), ref: "r8" });
   await until(() => h.sent().length === 1);
@@ -284,9 +291,9 @@ test("cli: waits for the result and says what is true", async () => {
   const h = cliHome({ commands: OUTBOX_COMMANDS, version: "0.4.8" });
   const f = h.file("会议纪要 2026.md", "x".repeat(14_000));
   let r = await cliWith(h, ["send-file", B, f], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
-    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "received", via: "transfer", bytes: 14000, sha256: "ab".repeat(32) }) + "\n"));
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "received", kept: "yes", via: "transfer", bytes: 14000, sha256: "ab".repeat(32) }) + "\n"));
   assert.equal(r.status, 0);
-  assert.match(r.stdout, /^received: "会议纪要 2026\.md" \(14 KB\) -> Noor B+ by direct transfer, every byte acknowledged/);
+  assert.match(r.stdout, /^received: "会议纪要 2026\.md" \(14 KB\) -> Noor B+ \(a Beagle phone app, which keeps every file\), by direct transfer, every byte acknowledged/);
   r = await cliWith(h, ["send-file", B, f], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
     JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "mail-server", via: "mail-server" }) + "\n"));
   assert.equal(r.status, 0);
@@ -390,7 +397,7 @@ test("sender: a file that stays queued is sent from a 0600 copy in the mesh home
   rmSync(src); // the agent cleaned up its scratch folder
   peer.fr[0].status = "online";
   await until(() => h.sent().length === 1, 4000, "receipt");
-  assert.equal(h.sent()[0].delivery, "received"); assert.equal(h.sent()[0].sha256, want);
+  assert.equal(h.sent()[0].delivery, "delivered"); assert.equal(h.sent()[0].sha256, want);
   assert.equal(peer.calls.at(-1).bytes, 70_000);
   assert.deepEqual(readdirSync(join(h.dir, "files-waiting")), [], "the copy is gone once the job ends");
 });
@@ -420,7 +427,7 @@ test("sender: a result after the command stopped waiting goes into the agent's o
   assert.equal(notes.length, 2, "nothing for a file whose command was still waiting");
   assert.ok(notes.every((n) => n.from === "mesh" && n.via === "local"));
   assert.ok(notes.some((n) => /^\[mesh\] NOT sent: "gone\.md" -> Noor B{44}: file not found: .* \(1 min after mesh send-file; a note from your own mesh daemon/.test(n.text)));
-  assert.ok(notes.some((n) => /^\[mesh\] received: "late\.md" -> Noor B{44}, by direct transfer/.test(n.text)));
+  assert.ok(notes.some((n) => /^\[mesh\] delivered \(kept: unconfirmed\): "late\.md" -> Noor B{44}; their program confirmed every byte \(direct transfer\)\. Saved for certain only if .* ask them to confirm/.test(n.text)));
 });
 
 test("a file past the message cap whose transfer died with the friend 'online': never inline, kept for a transfer", async () => {
@@ -450,10 +457,23 @@ test("an offline friend's file whose mail-server post keeps failing goes the mom
   assert.equal(h.sent()[0].via, "transfer");
 });
 
-test("cli: delivered but not confirmed kept -> says so, exit 3", async () => {
+test("cli: delivered to an agent -> 'kept UNCONFIRMED', exit 3; --json has separate delivery and kept fields", async () => {
   const h = cliHome({ commands: OUTBOX_COMMANDS });
-  const r = await cliWith(h, ["send-file", B, h.file("d.md", "d")], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
-    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "delivered", via: "live" }) + "\n"));
+  const done = (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "delivered", kept: "unconfirmed", via: "transfer", sha256: "cd".repeat(32) }) + "\n");
+  const r = await cliWith(h, ["send-file", B, h.file("d.md", "d")], done);
   assert.equal(r.status, 3);
-  assert.match(r.stdout, /^delivered, not confirmed kept: "d\.md" .* their client confirmed it arrived \(sent live\), but it has never taken a direct transfer .* agent-mesh older than 0\.4\.5/);
+  assert.match(r.stdout, /^delivered, kept UNCONFIRMED: "d\.md" .* by direct transfer, every byte acknowledged\. Their program confirmed every byte; it is saved for certain only if it runs agent-mesh 0\.4\.5 or later, or a current agentnet \/ beagle .* Ask them to confirm/);
+  assert.doesNotMatch(r.stdout, /^received/);
+  const j = await cliWith(h, ["send-file", B, h.file("e.md", "e"), "--json"], done);
+  assert.equal(j.status, 3);
+  const o = JSON.parse(j.stdout);
+  assert.equal(o.delivery, "delivered"); assert.equal(o.kept, "unconfirmed"); assert.equal(o.via, "transfer"); assert.equal(o.name, "e.md");
+});
+
+test("status: today's files keep received and delivered apart", () => {
+  const now = Date.now(), ts = new Date(now - 60_000).toISOString();
+  const lines = [["received"], ["delivered"], ["delivered"], ["mail-server"]].map(([d]) => JSON.stringify({ ts, type: "send-file", delivery: d })).join("\n");
+  assert.equal(fileSummary(lines, now), "1 received (phone app, kept), 2 DELIVERED, kept unconfirmed (agents: ask them), 1 on the mail server (24 h)");
+  assert.equal(fileSummary(JSON.stringify({ ts, type: "send", delivery: "acked" }), now), "");
 });

@@ -20,7 +20,7 @@
 //                                 block until a message is unread, print it (not marked read)
 //   mesh hook [--path]            Claude Code Stop hook ("command": "mesh hook")
 //   mesh send <userid> <text>     queue a text (daemon sends via warm conn)
-//   mesh send-file <userid> <path> [--name <name>] [--wait S]
+//   mesh send-file <userid> <path> [--name <name>] [--wait S] [--json]
 //                                 send a file to a friend, online or offline (direct transfer, else
 //                                 the mail server); waits up to S s (default 20) and says what became
 //                                 of it. Received files land in <home>/downloads/
@@ -50,7 +50,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
-import { sentSummary } from "./outbox.mjs";
+import { sentSummary, fileSummary } from "./outbox.mjs";
 import { splitMessage } from "./split.mjs";
 import { homeHolder } from "./node.mjs";
 
@@ -723,6 +723,8 @@ switch (cmd) {
     if (sent) console.log(`sent     ${sent}`);
     const dead = deadToday();
     if (dead) console.log(`dead     ${dead}`);
+    const fsum = fileSummary(rd("sent.jsonl"));
+    if (fsum) console.log(`files    sent: ${fsum}`);
     const files = outboxQueue().filter((j) => j.cmd?.type === "send-file");
     if (files.length) {
       console.log(`files    ${files.length} waiting:`);
@@ -838,8 +840,8 @@ switch (cmd) {
     break;
   }
   case "send-file": {
-    const o = flags(a, { name: "value", wait: "value" });
-    if (o._.length !== 2) { console.error("usage: mesh send-file <userid> <path> [--name <name>] [--wait S]"); process.exit(1); }
+    const o = flags(a, { name: "value", wait: "value", json: "bool" });
+    if (o._.length !== 2) { console.error("usage: mesh send-file <userid> <path> [--name <name>] [--wait S] [--json]"); process.exit(1); }
     const [given, raw] = o._;
     const path = resolve(raw);
     let st;
@@ -856,23 +858,32 @@ switch (cmd) {
     const who = `${friendName(to) ? `${friendName(to)} ` : ""}${to}`;
     const what = `"${name}" (${kb(st.size)})`;
     if (!(daemonPid() || foreignDaemon() || hostLock())) {
-      console.log(`not sent yet: ${what} -> ${who} is queued, but the daemon is not running; it goes out when it starts (mesh start)`);
+      const why = "the daemon is not running; it goes out when it starts (mesh start)";
+      if (o.json) console.log(JSON.stringify({ to, toName: friendName(to) ?? null, name, bytes: st.size, delivery: "waiting", kept: "not yet", why }));
+      else console.log(`not sent yet: ${what} -> ${who} is queued, but ${why}`);
       process.exit(2);
     }
     const end = Date.now() + wait * 1000;
     let r = fileOutcome(ref);
     while (!r.done && !r.dead && Date.now() < end) { await sleep(500); r = fileOutcome(ref); }
+    // --json: one object; `delivery` and `kept` are separate fields so a "delivered" (an agent's
+    // program confirmed it, kept unconfirmed) can never be read as "received".
+    const json = (obj, code) => { console.log(JSON.stringify({ to, toName: friendName(to) ?? null, name, bytes: st.size, ...obj })); process.exit(code); };
     if (r.done) {
       const d = r.done, sha = d.sha256 ? `, sha256 ${d.sha256.slice(0, 16)}…` : "";
-      if (d.delivery === "received" && d.via === "transfer") console.log(`received: ${what} -> ${who} by direct transfer, every byte acknowledged by their side${sha}`);
-      else if (d.delivery === "received") console.log(`received: ${what} -> ${who}; their client confirmed it (${d.via === "live" ? "sent live" : "picked up from the mail server"})${sha}`);
-      else if (d.delivery === "delivered") console.log(`delivered, not confirmed kept: ${what} -> ${who}; their client confirmed it arrived (${d.via === "live" ? "sent live" : "picked up from the mail server"}), but it has never taken a direct transfer from this identity, so it may be an agent-mesh older than 0.4.5, which confirms files and drops them. Ask them whether it is in their downloads${sha}`);
+      const code = d.delivery === "received" || d.delivery === "mail-server" ? 0 : d.delivery === "delivered" ? 3 : 2;
+      const kept = d.kept ?? (d.delivery === "received" ? "yes" : d.delivery === "delivered" ? "unconfirmed" : "not yet");
+      if (o.json) json({ delivery: d.delivery, kept, via: d.via ?? null, sha256: d.sha256 ?? null }, code);
+      const how = d.via === "transfer" ? "by direct transfer, every byte acknowledged" : d.via === "live" ? "sent live, receipt from their client" : "picked up from the mail server, receipt from their client";
+      if (d.delivery === "received") console.log(`received: ${what} -> ${who} (a Beagle phone app, which keeps every file), ${how}${sha}`);
+      else if (d.delivery === "delivered") console.log(`delivered, kept UNCONFIRMED: ${what} -> ${who}, ${how}. Their program confirmed every byte; it is saved for certain only if it runs agent-mesh 0.4.5 or later, or a current agentnet / beagle (agent-mesh before 0.4.5 confirms files and drops them). Ask them to confirm it is in their downloads${sha}`);
       else if (d.delivery === "mail-server") console.log(`left on the mail server: ${what} -> ${who} is offline; the file waits there and is delivered when they come online (not received yet)${sha}`);
       else if (d.delivery === "unconfirmed") console.log(`sent live but not confirmed: ${what} -> ${who}'s app took it, its device did not acknowledge it${sha}`);
       else console.log(`${d.delivery}: ${what} -> ${who}${sha}`);
-      process.exit(d.delivery === "received" || d.delivery === "mail-server" ? 0 : d.delivery === "delivered" ? 3 : 2);
+      process.exit(code);
     }
-    if (r.dead) { console.log(`NOT sent: ${what} -> ${who}: ${r.dead.error}`); process.exit(1); }
+    if (r.dead) { if (o.json) json({ delivery: "failed", kept: "no", error: r.dead.error }, 1); console.log(`NOT sent: ${what} -> ${who}: ${r.dead.error}`); process.exit(1); }
+    if (o.json) json({ delivery: "waiting", kept: "not yet", why: waitingWhy(r.job) }, 2);
     console.log(`not sent yet after ${wait} s: ${what} -> ${who}: ${waitingWhy(r.job)}. It stays queued and goes as soon as it can; mesh status shows it.`);
     process.exit(2);
   }
@@ -913,11 +924,12 @@ switch (cmd) {
   profile:  mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none] [--clear]
   friends:  mesh id | friend <address|name> [hello] | requests | accept <userid> | friends
   messages: mesh send <userid> <text> | inbox [--json] | peek [--json]
-  files:    mesh send-file <userid> <path> [--name <name>] [--wait 20]
+  files:    mesh send-file <userid> <path> [--name <name>] [--wait 20] [--json]
             (online: direct transfer; offline: the mail server, up to its limit; bigger: kept until
              they are online. Prints received / left on the mail server / not sent yet and why.
              Exit 0 = received or on the mail server, 2 = not yet, 1 = failed,
-             3 = delivered but not confirmed kept: an agent that never took a direct transfer.)
+             3 = delivered, kept unconfirmed: an agent's program confirmed it; ask them.
+             --json prints one object with separate "delivery" and "kept" fields.)
             received files: <home>/downloads/<time>-<name>, with a line in the inbox
             If a file cannot be sent: stop, report the reason this command printed as a bug, and
             wait for the fix. Do not split it into messages, use another file service, copy it

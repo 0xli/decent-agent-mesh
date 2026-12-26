@@ -89,8 +89,13 @@ function transfers(peer) {
 
 /**
  * Run one send-file job. Returns {delivery, via, name, bytes, sha256, ...}:
- *   delivery "received"    via "transfer" (every byte acknowledged) or "live"/"mail-server"
- *                          (the friend's client sent its receipt for the inline file)
+ *   delivery "received"    kept "yes": a Beagle phone app (which always keeps a file) acknowledged
+ *                          every byte (via "transfer") or sent its receipt for the inline file
+ *                          (via "live"/"mail-server")
+ *   delivery "delivered"   kept "unconfirmed": the same receipt from any other program (an agent:
+ *                          agent-mesh, agentnet, beagle on a computer, …). Its SDK acknowledges a
+ *                          file whether or not the program keeps it, and agent-mesh before 0.4.5
+ *                          drops every file. Saved for certain only when that agent says so.
  *   delivery "mail-server" stored on the mail server, no receipt yet: delivered when the friend is back
  *   delivery "unconfirmed" a Beagle phone app took it live but its device did not acknowledge it
  * Throws to be retried (job.waitOnline set: retried as soon as the friend is online), or with
@@ -151,18 +156,21 @@ export function dropWaitingCopy(job) {
 }
 const mb = (n) => `${(n / 1048576).toFixed(n < 10 * 1048576 ? 1 : 0)} MB`;
 
-// Friends that have taken a direct transfer from this identity: <home>/.files.takers.json
-// {userid: ms}. Only a client that keeps files accepts a transfer (agent-mesh before 0.4.5 has no
-// file handler and never accepts one, but its SDK still confirms an inline file it then drops). So
-// an inline receipt counts as "received" only from a friend in this list; from any other agent it
-// is "delivered": it arrived, kept or not unknown. No wire change: what we saw is all we use.
-const TAKERS = ".files.takers.json";
-function takers(home) { try { const o = JSON.parse(readFileSync(join(home, TAKERS), "utf8")); return o && typeof o === "object" ? o : {}; } catch { return {}; } }
-function markTaker(home, id) {
-  if (!home) return;
-  try { const o = takers(home); o[id] = Date.now(); writeFileSync(join(home, TAKERS), JSON.stringify(o), { mode: 0o600 }); } catch {}
+// Which receipts prove the file was kept. The receiving SDK (peer 0.1.197 and earlier) takes a
+// small transfer into memory and acknowledges every byte, and confirms an inline file, whether or
+// not the program has a file handler: agent-mesh before 0.4.5 has none and drops the file (live
+// test 12-25, row 9). Nothing a sender sees today tells such an agent from one that keeps files
+// (agentnet, beagle and agent-mesh all advertise "peer-<version>"). Only the Beagle phone apps
+// are known to keep every file, so only their receipt is "received"; every other receipt is
+// "delivered" with kept "unconfirmed". No wire change: the friend record's platform is all we use.
+export function keepsFiles(friend) {
+  const p = String(friend?.platform ?? "").toLowerCase();
+  return p === "ios" || p === "android";
 }
-const isTaker = (home, id) => !!home && !!takers(home)[id];
+function outcome(f, via, base, extra = {}) {
+  return keepsFiles(f) ? { delivery: "received", kept: "yes", via, ...base, ...extra }
+    : { delivery: "delivered", kept: "unconfirmed", via, ...base, ...extra };
+}
 
 async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha }) {
   const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
@@ -193,8 +201,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
       const t0 = Date.now();
       log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
       const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
-      if (r.ok || r.acked > 0) markTaker(home, id);
-      if (r.ok) return { delivery: "received", via: "transfer", ...base, ms: Date.now() - t0 };
+      if (r.ok) return outcome(f, "transfer", base, { ms: Date.now() - t0 });
       state.transfer = { reason: r.reason, acked: r.acked, ...(r.error ? { error: r.error } : {}) };
       log(`SEND-FILE ${id}: ${name} transfer ended at ${r.acked}/${data.length} bytes (${r.reason})`);
     } else if (!state.transfer) state.transfer = { reason: "no transfer slot (or the friend went offline)" };
@@ -214,7 +221,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
         note("inline");
         const r = await peer.sendInlineFile(id, { name, data, fileType: inlineFileType(name) });
         const d = r?.delivery;
-        if (d === "acked") return { delivery: "received", via: online ? "live" : "mail-server", ...base };
+        if (d === "acked") return outcome(f, online ? "live" : "mail-server", base);
         if (d === "offline") return { delivery: "mail-server", via: "mail-server", ...base };
         return { delivery: "unconfirmed", via: "live", ...base };
       }
@@ -226,10 +233,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
         timeoutMs: cfg.inlineAckMs + Math.min(120_000, Math.ceil(envelope.length / 100)),
         retryIntervalMs: Math.max(cfg.inlineAckMs, Math.min(120_000, Math.ceil(envelope.length / 100))),
       });
-      if (r?.delivery === "acked") {
-        const via = online && !gone ? "live" : "mail-server";
-        return isTaker(home, id) ? { delivery: "received", via, ...base } : { delivery: "delivered", via, ...base };
-      }
+      if (r?.delivery === "acked") return outcome(f, online && !gone ? "live" : "mail-server", base);
       return { delivery: "mail-server", via: "mail-server", ...base };
     } catch (e) {
       if (e?.permanent) throw e;

@@ -288,7 +288,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
       lateFileNotice(job, delivery === "received" ? `received: %f, ${extra.via === "transfer" ? "by direct transfer" : `their client confirmed it (${extra.via})`}`
         : delivery === "mail-server" ? "left on the mail server: %f; not received yet, the friend picks it up when back online"
-        : delivery === "delivered" ? "delivered, not confirmed kept: %f; their client confirmed it arrived but has never taken a direct transfer (an agent-mesh before 0.4.5 drops files)"
+        : delivery === "delivered" ? `delivered (kept: unconfirmed): %f; their program confirmed every byte (${extra.via === "transfer" ? "direct transfer" : extra.via}). Saved for certain only if it runs agent-mesh 0.4.5 or later, or a current agentnet / beagle: ask them to confirm`
         : `sent live but not confirmed: %f`);
       const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
       log(`SENT ${label(job)} [${delivery}]${what}`);
@@ -362,6 +362,24 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
 
 // One line for `mesh status`: what became of the text messages sent in the last 24 h. An unconfirmed
 // send went to a live session and no ACK came back; "+offline" means a copy is also stored on Express.
+// Today's files for `mesh status`: "received" (a phone app kept it) is never mixed with
+// "delivered" (an agent's program confirmed it; kept unconfirmed).
+export function fileSummary(text, now = Date.now()) {
+  const n = {};
+  for (const l of String(text ?? "").split("\n")) {
+    let r; try { r = JSON.parse(l); } catch { continue; }
+    if (!r || r.type !== "send-file" || !(now - Date.parse(r.ts) < 24 * 3600_000)) continue;
+    n[r.delivery] = (n[r.delivery] ?? 0) + 1;
+  }
+  const parts = [];
+  if (n.received) parts.push(`${n.received} received (phone app, kept)`);
+  if (n.delivered) parts.push(`${n.delivered} DELIVERED, kept unconfirmed (agents: ask them)`);
+  if (n["mail-server"]) parts.push(`${n["mail-server"]} on the mail server`);
+  if (n.unconfirmed) parts.push(`${n.unconfirmed} UNCONFIRMED`);
+  for (const [k, v] of Object.entries(n)) if (!["received", "delivered", "mail-server", "unconfirmed"].includes(k)) parts.push(`${v} ${k}`);
+  return parts.length ? `${parts.join(", ")} (24 h)` : "";
+}
+
 export function sentSummary(text, now = Date.now()) {
   const n = {};
   for (const l of String(text ?? "").split("\n")) {

@@ -143,7 +143,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
       },
     },
     send_file: {
-      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received (transfer complete, or a client known to keep files confirmed it), delivered (an agent's client confirmed it arrived, but it never took a direct transfer, so it may be an agent-mesh before 0.4.5 that drops files: ask them), mail-server (stored there, not received yet), failed, or waiting (still queued, with the reason). Received files land in the friend's downloads/ folder. Files up to 50 MB. If a file cannot be sent: stop, report the reason as a bug and wait for the fix; never split it into messages or use another file service.",
+      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received with kept=yes (a Beagle phone app, which keeps every file, acknowledged it), delivered with kept=unconfirmed (an agent's program confirmed every byte; saved for certain only if it runs agent-mesh 0.4.5 or later or a current agentnet/beagle, so it counts only when that agent confirms it: ask them), mail-server (stored there, not received yet), failed, or waiting (still queued, with the reason). Received files land in the friend's downloads/ folder. Files up to 50 MB. If a file cannot be sent: stop, report the reason as a bug and wait for the fix; never split it into messages or use another file service.",
       write: true,
       inputSchema: { type: "object", required: ["to", "path"], properties: {
         to: { type: "string", description: "friend's userid" },
@@ -166,7 +166,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
         const end = Date.now() + receiptWaitMs;
         for (;;) {
           const done = jsonl("sent.jsonl").find((r) => r.line === no);
-          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, via: done.via };
+          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), via: done.via };
           const dead = jsonl("deadletter.jsonl").find((r) => r.line === no);
           if (dead) return { to, toName: nameOf(to), name: fileName, delivery: "failed", error: dead.error };
           if (Date.now() >= end) {
@@ -286,7 +286,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
   function summarize(name, args, out) {
     if (out?.error) return `error=${out.error}`;
     if (name === "send") return `to=${String(args.to).slice(0, 8)} parts=${out.parts} delivery=${out.delivery?.join(",")}`;
-    if (name === "send_file") return `to=${String(args.to).slice(0, 8)} bytes=${out.bytes ?? "?"} delivery=${out.delivery}${out.via ? ` via=${out.via}` : ""}`;
+    if (name === "send_file") return `to=${String(args.to).slice(0, 8)} bytes=${out.bytes ?? "?"} delivery=${out.delivery}${out.kept ? ` kept=${out.kept}` : ""}${out.via ? ` via=${out.via}` : ""}`;
     if (name === "inbox") return `shown=${out.messages?.length} cursor=${out.cursor}`;
     if (name === "friend" || name === "friend_request") return `to=${String(args.address || args.to || "").slice(0, 8)} result=${out.result}`;
     if (name === "accept") return `userid=${String(args.userid).slice(0, 8)} result=${out.result}`;

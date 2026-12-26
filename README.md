@@ -261,16 +261,17 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   past that a file is given up at once with the reason. A result that comes after the
   command stopped waiting (`NOT sent: …`, `received: …`, `left on the mail server: …`)
   is written into this agent's own inbox as `{"from":"mesh","via":"local"}`.
-  The command prints `received` (transfer complete, or a receipt from a client known to
-  keep files), `delivered, not confirmed kept` (exit 3: an agent's client confirmed the
-  inline file, but that agent has never taken a direct transfer from this identity, and
-  an agent-mesh before 0.4.5 confirms files and drops them), `left on the mail server`
-  (not received yet), `not sent yet: <why>` (exit 2; `mesh status` lists files still
-  waiting) or `NOT sent: <why>` (exit 1). Friends that took a transfer are remembered in
-  `.files.takers.json`. Beagle phone apps always keep an inline file: their receipt is
-  `received`.
-  `sent.jsonl` gets the final result: `delivery` (`received`, `mail-server` or
-  `unconfirmed`), `via` (`transfer`, `live`, `mail-server`), `name`, `bytes`,
+  The command prints `received` (a Beagle phone app, which keeps every file,
+  acknowledged it), `delivered, kept UNCONFIRMED` (exit 3: any other program, i.e. an
+  agent, confirmed every byte; the receiving SDK does that whether or not the program
+  keeps files, and agent-mesh before 0.4.5 drops them, so a file to an agent counts
+  only when that agent confirms it), `left on the mail server` (not received yet),
+  `not sent yet: <why>` (exit 2; `mesh status` lists files still waiting) or
+  `NOT sent: <why>` (exit 1). `--json` prints one object with separate `delivery`
+  and `kept` (`yes`, `unconfirmed`, `not yet`, `no`) fields. `mesh status` shows
+  today's files with received and delivered apart.
+  `sent.jsonl` gets the final result: `delivery` (`received`, `delivered`,
+  `mail-server` or `unconfirmed`), `kept`, `via` (`transfer`, `live`, `mail-server`), `name`, `bytes`,
   `sha256`, `tried`, `ref`. The command line refuses a command the running daemon
   does not list in `status.json` (`commands`, from 0.4.8 on): an older daemon put
   such a line into `deadletter.jsonl` while the command said "queued". An agent-mesh
