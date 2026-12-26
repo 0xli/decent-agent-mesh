@@ -100,12 +100,21 @@ test("friend offline: inline through the mail server; the envelope is peer.sendI
   assert.equal(inlineEnvelope("a.txt", Buffer.from("hello file")), peer.calls[0].text);
 });
 
-test("friend offline, its client picks it up at once (doorbell) and sends the receipt: received", async () => {
+test("friend offline, its client picks it up at once and sends the receipt: 'delivered' until it has taken a transfer, then 'received'", async () => {
   const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }], inline: async () => ({ delivery: "acked" }) });
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
   h.put({ type: "send-file", to: B, path: h.file("x.bin", "x"), ref: "r3" });
   await until(() => h.sent().length === 1);
-  assert.equal(h.sent()[0].delivery, "received"); assert.equal(h.sent()[0].via, "mail-server");
+  assert.equal(h.sent()[0].delivery, "delivered", "an agent-mesh before 0.4.5 confirms an inline file and drops it");
+  assert.equal(h.sent()[0].via, "mail-server");
+  peer.fr[0].status = "online";
+  h.put({ type: "send-file", to: B, path: h.file("t.bin", "t"), ref: "r3b" });
+  await until(() => h.sent().length === 2);
+  assert.equal(h.sent()[1].via, "transfer");
+  peer.fr[0].status = "offline";
+  h.put({ type: "send-file", to: B, path: h.file("y.bin", "y"), ref: "r3c" });
+  await until(() => h.sent().length === 3);
+  assert.equal(h.sent()[2].delivery, "received", "it has taken a transfer, so it keeps files");
 });
 
 test("the transfer ends half way (friend gone): the same file goes inline once; one delivery id for every inline try", async () => {
@@ -439,4 +448,12 @@ test("an offline friend's file whose mail-server post keeps failing goes the mom
   peer.fr[0].status = "online";
   await until(() => h.sent().length === 1, 4000, "receipt");
   assert.equal(h.sent()[0].via, "transfer");
+});
+
+test("cli: delivered but not confirmed kept -> says so, exit 3", async () => {
+  const h = cliHome({ commands: OUTBOX_COMMANDS });
+  const r = await cliWith(h, ["send-file", B, h.file("d.md", "d")], (cmd) => appendFileSync(join(h.dir, "sent.jsonl"),
+    JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "delivered", via: "live" }) + "\n"));
+  assert.equal(r.status, 3);
+  assert.match(r.stdout, /^delivered, not confirmed kept: "d\.md" .* their client confirmed it arrived \(sent live\), but it has never taken a direct transfer .* agent-mesh older than 0\.4\.5/);
 });

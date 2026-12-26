@@ -288,6 +288,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
       lateFileNotice(job, delivery === "received" ? `received: %f, ${extra.via === "transfer" ? "by direct transfer" : `their client confirmed it (${extra.via})`}`
         : delivery === "mail-server" ? "left on the mail server: %f; not received yet, the friend picks it up when back online"
+        : delivery === "delivered" ? "delivered, not confirmed kept: %f; their client confirmed it arrived but has never taken a direct transfer (an agent-mesh before 0.4.5 drops files)"
         : `sent live but not confirmed: %f`);
       const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
       log(`SENT ${label(job)} [${delivery}]${what}`);

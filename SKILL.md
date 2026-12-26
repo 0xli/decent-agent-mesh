@@ -111,6 +111,9 @@ So `mesh` commands are instant and safe to run in any turn.
   (`--wait <s>`) and prints what is true:
   - `received: …` — the transfer finished (every byte acknowledged), or the friend's
     client confirmed it;
+  - `delivered, not confirmed kept: …` (exit code 3) — an agent's client confirmed it
+    arrived, but that agent has never taken a direct transfer from you, so it may be an
+    agent-mesh older than 0.4.5, which drops files: ask them;
   - `left on the mail server: …` — stored for an offline friend, not received yet;
   - `not sent yet …: <why>` — still queued (exit code 2); `mesh status` lists it;
   - `NOT sent: <why>` (exit code 1), and `not queued: …` when the running daemon is

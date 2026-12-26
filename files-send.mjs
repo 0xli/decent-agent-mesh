@@ -103,7 +103,7 @@ export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg
   // What this job has tried so far; kept in the outbox state across retries and restarts.
   if (!job.file || job.file.sha256 !== sha) job.file = { sha256: sha, tried: [], ...(job.file?.waiting ? { waiting: job.file.waiting } : {}) };
   try {
-    return await attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha });
+    return await attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha });
   } catch (e) {
     // It stays queued: from now on it is sent from a copy in the mesh home, because the agent's
     // file (often a scratch file) may be gone by the next try.
@@ -151,7 +151,20 @@ export function dropWaitingCopy(job) {
 }
 const mb = (n) => `${(n / 1048576).toFixed(n < 10 * 1048576 ? 1 : 0)} MB`;
 
-async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) {
+// Friends that have taken a direct transfer from this identity: <home>/.files.takers.json
+// {userid: ms}. Only a client that keeps files accepts a transfer (agent-mesh before 0.4.5 has no
+// file handler and never accepts one, but its SDK still confirms an inline file it then drops). So
+// an inline receipt counts as "received" only from a friend in this list; from any other agent it
+// is "delivered": it arrived, kept or not unknown. No wire change: what we saw is all we use.
+const TAKERS = ".files.takers.json";
+function takers(home) { try { const o = JSON.parse(readFileSync(join(home, TAKERS), "utf8")); return o && typeof o === "object" ? o : {}; } catch { return {}; } }
+function markTaker(home, id) {
+  if (!home) return;
+  try { const o = takers(home); o[id] = Date.now(); writeFileSync(join(home, TAKERS), JSON.stringify(o), { mode: 0o600 }); } catch {}
+}
+const isTaker = (home, id) => !!home && !!takers(home)[id];
+
+async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha }) {
   const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
   if (!f) throw permanent(`Not a friend: ${to}`);
   if (f.status === "requested" || !isFriend(peer, f.pubkey)) throw new Error("waiting for the friend to accept the request");
@@ -180,6 +193,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) 
       const t0 = Date.now();
       log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
       const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
+      if (r.ok || r.acked > 0) markTaker(home, id);
       if (r.ok) return { delivery: "received", via: "transfer", ...base, ms: Date.now() - t0 };
       state.transfer = { reason: r.reason, acked: r.acked, ...(r.error ? { error: r.error } : {}) };
       log(`SEND-FILE ${id}: ${name} transfer ended at ${r.acked}/${data.length} bytes (${r.reason})`);
@@ -212,7 +226,10 @@ async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) 
         timeoutMs: cfg.inlineAckMs + Math.min(120_000, Math.ceil(envelope.length / 100)),
         retryIntervalMs: Math.max(cfg.inlineAckMs, Math.min(120_000, Math.ceil(envelope.length / 100))),
       });
-      if (r?.delivery === "acked") return { delivery: "received", via: online && !gone ? "live" : "mail-server", ...base };
+      if (r?.delivery === "acked") {
+        const via = online && !gone ? "live" : "mail-server";
+        return isTaker(home, id) ? { delivery: "received", via, ...base } : { delivery: "delivered", via, ...base };
+      }
       return { delivery: "mail-server", via: "mail-server", ...base };
     } catch (e) {
       if (e?.permanent) throw e;

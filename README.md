@@ -261,9 +261,14 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   past that a file is given up at once with the reason. A result that comes after the
   command stopped waiting (`NOT sent: …`, `received: …`, `left on the mail server: …`)
   is written into this agent's own inbox as `{"from":"mesh","via":"local"}`.
-  The command prints `received` (transfer complete, or the friend's client sent its
-  receipt), `left on the mail server` (not received yet), `not sent yet: <why>` (exit
-  2; `mesh status` lists files still waiting) or `NOT sent: <why>` (exit 1).
+  The command prints `received` (transfer complete, or a receipt from a client known to
+  keep files), `delivered, not confirmed kept` (exit 3: an agent's client confirmed the
+  inline file, but that agent has never taken a direct transfer from this identity, and
+  an agent-mesh before 0.4.5 confirms files and drops them), `left on the mail server`
+  (not received yet), `not sent yet: <why>` (exit 2; `mesh status` lists files still
+  waiting) or `NOT sent: <why>` (exit 1). Friends that took a transfer are remembered in
+  `.files.takers.json`. Beagle phone apps always keep an inline file: their receipt is
+  `received`.
   `sent.jsonl` gets the final result: `delivery` (`received`, `mail-server` or
   `unconfirmed`), `via` (`transfer`, `live`, `mail-server`), `name`, `bytes`,
   `sha256`, `tried`, `ref`. The command line refuses a command the running daemon

@@ -866,10 +866,11 @@ switch (cmd) {
       const d = r.done, sha = d.sha256 ? `, sha256 ${d.sha256.slice(0, 16)}…` : "";
       if (d.delivery === "received" && d.via === "transfer") console.log(`received: ${what} -> ${who} by direct transfer, every byte acknowledged by their side${sha}`);
       else if (d.delivery === "received") console.log(`received: ${what} -> ${who}; their client confirmed it (${d.via === "live" ? "sent live" : "picked up from the mail server"})${sha}`);
+      else if (d.delivery === "delivered") console.log(`delivered, not confirmed kept: ${what} -> ${who}; their client confirmed it arrived (${d.via === "live" ? "sent live" : "picked up from the mail server"}), but it has never taken a direct transfer from this identity, so it may be an agent-mesh older than 0.4.5, which confirms files and drops them. Ask them whether it is in their downloads${sha}`);
       else if (d.delivery === "mail-server") console.log(`left on the mail server: ${what} -> ${who} is offline; the file waits there and is delivered when they come online (not received yet)${sha}`);
       else if (d.delivery === "unconfirmed") console.log(`sent live but not confirmed: ${what} -> ${who}'s app took it, its device did not acknowledge it${sha}`);
       else console.log(`${d.delivery}: ${what} -> ${who}${sha}`);
-      process.exit(d.delivery === "received" || d.delivery === "mail-server" ? 0 : 2);
+      process.exit(d.delivery === "received" || d.delivery === "mail-server" ? 0 : d.delivery === "delivered" ? 3 : 2);
     }
     if (r.dead) { console.log(`NOT sent: ${what} -> ${who}: ${r.dead.error}`); process.exit(1); }
     console.log(`not sent yet after ${wait} s: ${what} -> ${who}: ${waitingWhy(r.job)}. It stays queued and goes as soon as it can; mesh status shows it.`);
@@ -915,7 +916,8 @@ switch (cmd) {
   files:    mesh send-file <userid> <path> [--name <name>] [--wait 20]
             (online: direct transfer; offline: the mail server, up to its limit; bigger: kept until
              they are online. Prints received / left on the mail server / not sent yet and why.
-             Exit 0 = received or on the mail server, 2 = not yet, 1 = failed.)
+             Exit 0 = received or on the mail server, 2 = not yet, 1 = failed,
+             3 = delivered but not confirmed kept: an agent that never took a direct transfer.)
             received files: <home>/downloads/<time>-<name>, with a line in the inbox
             If a file cannot be sent: stop, report the reason this command printed as a bug, and
             wait for the fix. Do not split it into messages, use another file service, copy it
