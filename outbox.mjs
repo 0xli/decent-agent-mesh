@@ -162,7 +162,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     if (existsSync(STATE)) {
       try {
         const s = JSON.parse(readFileSync(STATE, "utf8"));
-        if (Number.isInteger(s.cursor) && Array.isArray(s.queue)) return s;
+        if (Number.isInteger(s.cursor) && Array.isArray(s.queue)) { for (const j of s.queue) delete j.runningSince; return s; }
       } catch (e) { log(`outbox: ${STATE} unreadable (${e.message}); rebuilding from .outbox.cursor`); }
     }
     // Upgrade from 0.1.x (only a cursor was kept), or the first run ever: a fresh
@@ -273,6 +273,8 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     running.add(job);
     job.attempts += 1;
     job.lastAttemptAt = Date.now();
+    job.runningSince = job.lastAttemptAt; // mesh status: "sending now", not "not tried yet"
+    try { save(); } catch {}
     log(`ATTEMPT ${job.attempts} ${label(job)}`);
     try {
       const result = await execute(job);
@@ -307,6 +309,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       }
     } finally {
       running.delete(job);
+      delete job.runningSince;
       save();
     }
   }

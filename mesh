@@ -250,6 +250,11 @@ function fileOutcome(ref) {
 // One line about a send-file job still in the queue.
 function waitingWhy(job) {
   if (!job) return "the daemon has not read it yet";
+  if (job.runningSince) {
+    const tried = job.file?.tried ?? [];
+    const how = tried.at(-1) === "inline" ? "inline, waiting for the receipt" : tried.length ? "direct transfer" : "starting";
+    return `sending now (${how}; attempt ${job.attempts}, ${Math.round((Date.now() - job.runningSince) / 1000)} s)${job.lastError ? `; last try: ${job.lastError}` : ""}`;
+  }
   if (!job.attempts) return "not tried yet";
   if (job.lastError) return job.lastError;
   const tried = job.file?.tried ?? [];

@@ -187,7 +187,11 @@ async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) 
   // 2. Inline, live or on the mail server.
   const envelope = inlineEnvelope(name, data);
   const overHard = envelope.length > MAIL_HARD_MAX;
-  if (!state.overLimit && (hasExpress || online) && !(overHard && !online)) {
+  // Past MAIL_HARD_MAX no message carries it at all (16 MiB is also the live message cap), so
+  // such a file only goes by direct transfer. A transfer that just died means the friend is not
+  // really there, whatever its status still says: then the mail server, not a live try.
+  const gone = /timeout|peer-offline|no-response/.test(String(state.transfer?.reason ?? ""));
+  if (!overHard && !state.overLimit && (hasExpress || (online && !gone))) {
     try {
       if (native) {
         if (typeof peer.sendInlineFile !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
@@ -200,13 +204,13 @@ async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) 
       }
       if (typeof peer.sendTextUntilAck !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
       note("inline");
-      log(`SEND-FILE ${id}: ${name} ${data.length} bytes inline (${envelope.length} encoded), ${online ? "live" : "mail server"}, id ${deliveryId}`);
+      log(`SEND-FILE ${id}: ${name} ${data.length} bytes inline (${envelope.length} encoded), ${online && !gone ? "live" : "mail server"}, id ${deliveryId}`);
       const r = await peer.sendTextUntilAck(id, envelope, {
         deliveryId,
-        timeoutMs: cfg.inlineAckMs + Math.ceil(envelope.length / 100),
-        retryIntervalMs: Math.max(cfg.inlineAckMs, Math.ceil(envelope.length / 100)),
+        timeoutMs: cfg.inlineAckMs + Math.min(120_000, Math.ceil(envelope.length / 100)),
+        retryIntervalMs: Math.max(cfg.inlineAckMs, Math.min(120_000, Math.ceil(envelope.length / 100))),
       });
-      if (r?.delivery === "acked") return { delivery: "received", via: online ? "live" : "mail-server", ...base };
+      if (r?.delivery === "acked") return { delivery: "received", via: online && !gone ? "live" : "mail-server", ...base };
       return { delivery: "mail-server", via: "mail-server", ...base };
     } catch (e) {
       if (e?.permanent) throw e;

@@ -413,3 +413,19 @@ test("sender: a result after the command stopped waiting goes into the agent's o
   assert.ok(notes.some((n) => /^\[mesh\] NOT sent: "gone\.md" -> Noor B{44}: file not found: .* \(1 min after mesh send-file; a note from your own mesh daemon/.test(n.text)));
   assert.ok(notes.some((n) => /^\[mesh\] received: "late\.md" -> Noor B{44}, by direct transfer/.test(n.text)));
 });
+
+test("a file past the message cap whose transfer died with the friend 'online': never inline, kept for a transfer", async () => {
+  const h = home(), peer = fakePeer({ transfer: () => "timeout" });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("huge.bin", Buffer.alloc(Math.ceil(MAIL_HARD_MAX * 3 / 4) + 10, 3)), ref: "h1" });
+  await until(() => h.state().queue[0]?.lastError, 4000);
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["transfer"]);
+  assert.match(h.state().queue[0].lastError, /kept until the friend is online/);
+});
+
+test("cli: mesh status says a running attempt is sending now", () => {
+  const h = cliHome();
+  writeFileSync(join(h.dir, ".outbox.state.json"), JSON.stringify({ cursor: 1, queue: [{ line: 0, attempts: 1, runningSince: Date.now() - 3000, file: { tried: ["transfer"] },
+    cmd: { type: "send-file", to: B, path: h.file("x.bin", "12345"), name: "x.bin" } }] }));
+  assert.match(run(h.dir, ["status"]).stdout, /"x\.bin" \(5 bytes\) -> Noor: sending now \(direct transfer; attempt 1, 3 s\)/);
+});
