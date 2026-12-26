@@ -429,3 +429,14 @@ test("cli: mesh status says a running attempt is sending now", () => {
     cmd: { type: "send-file", to: B, path: h.file("x.bin", "12345"), name: "x.bin" } }] }));
   assert.match(run(h.dir, ["status"]).stdout, /"x\.bin" \(5 bytes\) -> Noor: sending now \(direct transfer; attempt 1, 3 s\)/);
 });
+
+test("an offline friend's file whose mail-server post keeps failing goes the moment the friend is online", async () => {
+  const h = home(), peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }], inline: async () => { throw new Error("fetch failed"); } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  h.put({ type: "send-file", to: B, path: h.file("n.bin", "net"), ref: "n1" });
+  await until(() => h.state().queue[0]?.lastError, 4000);
+  assert.match(h.state().queue[0].lastError, /^the mail server did not take it: fetch failed \(the upload broke off or the server did not answer\); trying again/);
+  peer.fr[0].status = "online";
+  await until(() => h.sent().length === 1, 4000, "receipt");
+  assert.equal(h.sent()[0].via, "transfer");
+});

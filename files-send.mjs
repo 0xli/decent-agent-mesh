@@ -108,6 +108,8 @@ export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg
     // It stays queued: from now on it is sent from a copy in the mesh home, because the agent's
     // file (often a scratch file) may be gone by the next try.
     if (!e?.permanent && home) keepWaitingCopy({ home, job, data, cfg, log, why: e?.message ?? String(e) });
+    // Whatever failed while the friend was offline, the friend coming online is the best next try.
+    if (!e?.permanent && job.friendWasOnline === false) job.waitOnline = true;
     throw e;
   }
 }
@@ -214,7 +216,8 @@ async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) 
       return { delivery: "mail-server", via: "mail-server", ...base };
     } catch (e) {
       if (e?.permanent) throw e;
-      if (!tooLarge(e)) throw e; // network or server trouble: retried with back-off
+      // Network or server trouble: retried with back-off (and at once when the friend comes online).
+      if (!tooLarge(e)) throw new Error(`the mail server did not take it: ${e?.message ?? e} (the upload broke off or the server did not answer); trying again`);
       state.overLimit = true;
       log(`SEND-FILE ${id}: ${name} is over the mail server's limit (${e.message})`);
     }
