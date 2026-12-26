@@ -25,7 +25,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { diagCommand, notifyCommand, sendFileCommand } from "./commands.mjs";
-import { sendFileAnyWay } from "./files-send.mjs";
+import { dropWaitingCopy, sendFileAnyWay } from "./files-send.mjs";
 
 // The command types this outbox runs. The daemon writes them into status.json ("commands"), and
 // the `mesh` command line refuses a type the running daemon does not list (an older daemon put
@@ -238,7 +238,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       case "inline-file":
         return sendFileCommand({ peer, cmd, to: job.key, log });
       case "send-file":
-        return sendFileAnyWay({ peer, cmd, job, to: userOf(cmd), hasExpress, cfg: cfg.sendFile, log });
+        return sendFileAnyWay({ peer, cmd, job, to: userOf(cmd), hasExpress, home, cfg: cfg.sendFile, log });
       case "diag":
         return diagCommand({ peer, home, cmd, log });
       case "notify":
@@ -251,7 +251,23 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   const backoff = (attempt) =>
     Math.round(Math.min(cfg.retryMaxMs, cfg.retryBaseMs * 2 ** (attempt - 1)) * (0.8 + Math.random() * 0.4));
 
-  const drop = (job) => { const i = state.queue.indexOf(job); if (i >= 0) state.queue.splice(i, 1); };
+  const drop = (job) => { const i = state.queue.indexOf(job); if (i >= 0) state.queue.splice(i, 1); dropWaitingCopy(job); };
+
+  // A file whose result comes after the command stopped waiting (cmd.wait s, default 20): the
+  // agent is told in its own inbox, or it would never learn that the file was sent or given up.
+  function lateFileNotice(job, text) {
+    if (job.cmd.type !== "send-file") return;
+    const waited = (Number.isFinite(Number(job.cmd.wait)) ? Number(job.cmd.wait) : 20) * 1000 + 5000;
+    if (Date.now() - job.firstAt < waited) return;
+    let who = String(job.cmd.to);
+    try { const f = peer.friends().find((x) => x.pubkey === userOf(job.cmd) || x.userid === userOf(job.cmd)); if (f?.name) who = `${f.name} ${who}`; } catch {}
+    const name = String(job.cmd.name || String(job.cmd.path ?? "").split(/[\\/]/).pop() || "file");
+    const mins = Math.max(1, Math.round((Date.now() - job.firstAt) / 60_000));
+    try {
+      appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: iso(), from: "mesh", via: "local",
+        text: `[mesh] ${text.replace("%f", `"${name}" -> ${who}`)} (${mins} min after mesh send-file; a note from your own mesh daemon, not a message from a friend)` }) + "\n");
+    } catch (e) { log(`inbox note failed: ${e.message}`); }
+  }
 
   async function run(job) {
     running.add(job);
@@ -268,6 +284,9 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       if (job.cmd.ref) receipt.ref = job.cmd.ref;
       if (job.file?.tried?.length) receipt.tried = job.file.tried;
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
+      lateFileNotice(job, delivery === "received" ? `received: %f, ${extra.via === "transfer" ? "by direct transfer" : `their client confirmed it (${extra.via})`}`
+        : delivery === "mail-server" ? "left on the mail server: %f; not received yet, the friend picks it up when back online"
+        : `sent live but not confirmed: %f`);
       const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
       log(`SENT ${label(job)} [${delivery}]${what}`);
     } catch (e) {
@@ -276,9 +295,11 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       if (e?.permanent || PERMANENT.test(msg)) {
         drop(job);
         deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}) }, msg);
+        lateFileNotice(job, `NOT sent: %f: ${msg}`);
       } else if (Date.now() - job.firstAt >= cfg.giveUpMs) {
         drop(job);
         deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}) }, `gave up after ${job.attempts} attempts: ${msg}`);
+        lateFileNotice(job, `NOT sent: %f: gave up after ${job.attempts} attempts: ${msg}`);
       } else {
         const wait = backoff(job.attempts);
         job.nextAt = Date.now() + wait;
@@ -312,8 +333,11 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
         if (job.cmd.type !== "send" || now - job.lastAttemptAt < cfg.pipelineAfterMs || perKey.get(job.key) >= cfg.maxPerFriend) held.add(job.key);
         continue;
       }
-      held.add(job.key); // at most one new start per recipient per tick; a backing-off line holds the rest
       const wake = job.waitOnline && !job.friendWasOnline && isOnline(userOf(job.cmd));
+      // At most one new start per recipient per tick; a backing-off line holds the rest. A file
+      // that only waits for the friend to come online does not: a later, smaller file can still
+      // go through the mail server meanwhile.
+      if (!(job.cmd.type === "send-file" && job.waitOnline && !wake)) held.add(job.key);
       if ((job.nextAt > now && !wake) || total >= cfg.maxParallel) continue;
       if (wake) log(`WAKE ${label(job)}: the friend is online`);
       total += 1;

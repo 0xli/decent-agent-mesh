@@ -24,13 +24,14 @@
 // Uses @decentnetwork/peer calls that exist already: no new packet, no wire change, no
 // friend-rule change.
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { FILE_MAX, isFriend } from "./commands.mjs";
 
 export const SEND_FILE_DEFAULTS = {
   transferMaxMs: 30 * 60_000, // safety cap only: the SDK ends a stalled transfer itself after 60 s
   inlineAckMs: 15_000,        // after the inline file went out (live or mail server), wait this long for the receipt
+  waitingMaxBytes: 512 * 1024 * 1024, // copies of files still waiting to be sent, in all (files-waiting/)
 };
 // The mail server never takes a message over 16 MiB - 4 KiB of plaintext (express offline_limits
 // HARD_PLUS_MAX); free senders get 5 MiB. Past the hard cap nothing is posted at all.
@@ -95,23 +96,65 @@ function transfers(peer) {
  * Throws to be retried (job.waitOnline set: retried as soon as the friend is online), or with
  * .permanent never.
  */
-export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, cfg: over = {}, log = () => {} }) {
+export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg: over = {}, log = () => {} }) {
   const cfg = { ...SEND_FILE_DEFAULTS, ...over };
+  const data = readSource(cmd, job);
+  const sha = sha256(data);
+  // What this job has tried so far; kept in the outbox state across retries and restarts.
+  if (!job.file || job.file.sha256 !== sha) job.file = { sha256: sha, tried: [], ...(job.file?.waiting ? { waiting: job.file.waiting } : {}) };
+  try {
+    return await attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha });
+  } catch (e) {
+    // It stays queued: from now on it is sent from a copy in the mesh home, because the agent's
+    // file (often a scratch file) may be gone by the next try.
+    if (!e?.permanent && home) keepWaitingCopy({ home, job, data, cfg, log, why: e?.message ?? String(e) });
+    throw e;
+  }
+}
+
+/** The bytes to send: the job's own waiting copy if it has one (and it is intact), else cmd.path. */
+function readSource(cmd, job) {
+  const w = job.file?.waiting;
+  if (w) {
+    try { const d = new Uint8Array(readFileSync(w)); if (sha256(d) === job.file.sha256) return d; } catch {}
+  }
   if (!cmd.path) throw permanent("send-file has no path");
   let st;
   try { st = statSync(cmd.path); } catch { throw permanent(`file not found: ${cmd.path}`); }
   if (!st.isFile()) throw permanent(`not a file: ${cmd.path}`);
   if (st.size === 0) throw permanent(`file is empty: ${cmd.path}`);
   if (st.size > FILE_MAX) throw permanent(`file too large (${st.size} bytes, max ${FILE_MAX})`);
+  return new Uint8Array(readFileSync(cmd.path));
+}
+
+/** Copy a file that stays queued into <home>/files-waiting/ (0600), at most cfg.waitingMaxBytes in
+ *  all. Full: the job is given up now (dead letter), not hours later with "file not found". */
+function keepWaitingCopy({ home, job, data, cfg, log, why }) {
+  if (job.file?.waiting) { try { statSync(job.file.waiting); return; } catch {} }
+  const dir = join(home, "files-waiting");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let used = 0;
+  for (const n of readdirSync(dir)) { try { used += statSync(join(dir, n)).size; } catch {} }
+  if (used + data.length > cfg.waitingMaxBytes) {
+    throw permanent(`${why}; and it cannot wait: the files already waiting take ${mb(used)} of ${mb(cfg.waitingMaxBytes)} (files-waiting/)`);
+  }
+  const path = join(dir, `${job.line}-${job.file.sha256.slice(0, 16)}`);
+  writeFileSync(path, data, { mode: 0o600 });
+  job.file.waiting = path;
+  log(`SEND-FILE waiting copy ${path} (${data.length} bytes)`);
+}
+/** Delete a finished job's waiting copy. */
+export function dropWaitingCopy(job) {
+  if (job?.file?.waiting) { try { unlinkSync(job.file.waiting); } catch {} delete job.file.waiting; }
+}
+const mb = (n) => `${(n / 1048576).toFixed(n < 10 * 1048576 ? 1 : 0)} MB`;
+
+async function attempt({ peer, cmd, job, to, hasExpress, cfg, log, data, sha }) {
   const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
   if (!f) throw permanent(`Not a friend: ${to}`);
   if (f.status === "requested" || !isFriend(peer, f.pubkey)) throw new Error("waiting for the friend to accept the request");
   const id = f.pubkey;
-  const data = new Uint8Array(readFileSync(cmd.path));
-  const name = String(cmd.name || basename(cmd.path)).split(/[\\/]/).pop() || "file";
-  const sha = sha256(data);
-  // What this job has tried so far; kept in the outbox state across retries and restarts.
-  if (!job.file || job.file.sha256 !== sha) job.file = { sha256: sha, tried: [] };
+  const name = String(cmd.name || basename(String(cmd.path ?? ""))).split(/[\\/]/).pop() || "file";
   const state = job.file;
   const base = { name, bytes: data.length, sha256: sha };
   // The inline copies of this content share one id (a changed file gets a new one).

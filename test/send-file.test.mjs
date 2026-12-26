@@ -4,7 +4,7 @@ import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -333,4 +333,83 @@ test("cli: mesh status shows today's dead letters in one line", () => {
   appendFileSync(join(h.dir, "deadletter.jsonl"), [{ ts: now, error: "Not a friend: abc" }, { ts: now, error: "Not a friend: def" }, { ts: now, error: "file not found: /x" },
     { ts: "2020-01-01T00:00:00Z", error: "Not a friend: old" }].map((x) => JSON.stringify(x)).join("\n") + "\n");
   assert.match(run(h.dir, ["status"]).stdout, /\ndead {5}3 today, NOT sent: 2 Not a friend, 1 file not found \(deadletter\.jsonl\)/);
+});
+
+// ---- 73547c2 review fixes --------------------------------------------------------------------
+test("receiver: the same file again after the copy window is not stored twice, but the inbox says so", () => {
+  const h = home(), data = Buffer.from("weekly report v1");
+  const p1 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "report.md", data, via: "transfer" });
+  const kf = join(h.dir, ".files.kept.json");
+  const kept = JSON.parse(readFileSync(kf, "utf8"));
+  for (const k of Object.keys(kept)) kept[k].at -= 2 * 3600_000; // two hours ago: a new send, not a copy
+  writeFileSync(kf, JSON.stringify(kept));
+  const p2 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "report.md", data, via: "inline offline" });
+  assert.equal(p2, p1);
+  assert.equal(readdirSync(join(h.dir, "downloads")).length, 1);
+  const inbox = jsonl(join(h.dir, "inbox.jsonl"));
+  assert.equal(inbox.length, 2);
+  assert.equal(inbox[1].from, B); assert.equal(inbox[1].file, p1);
+  assert.match(inbox[1].text, /^\[file\] report\.md \(16 bytes\) sent again: the same file as .*report\.md$/);
+  // ...and a copy of that second send within the hour is silent again
+  saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "report.md", data, via: "transfer" });
+  assert.equal(jsonl(join(h.dir, "inbox.jsonl")).length, 2);
+});
+
+test("receiver: a kept file the agent changed since is not a copy; the fresh one is kept", () => {
+  const h = home(), data = Buffer.from("original text");
+  const p1 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "a.txt", data, via: "transfer" });
+  writeFileSync(p1, "the agent edited this"); // other size
+  const p2 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "a.txt", data, via: "transfer" });
+  assert.notEqual(p2, p1); assert.equal(sha(readFileSync(p2)), sha(data));
+  writeFileSync(p2, "original texT"); // same size, other bytes
+  const p3 = saveIncomingFile({ peer: rpeer, home: h.dir, from: B, name: "a.txt", data, via: "transfer" });
+  assert.notEqual(p3, p2); assert.equal(sha(readFileSync(p3)), sha(data));
+  assert.equal(jsonl(join(h.dir, "inbox.jsonl")).length, 3);
+});
+
+test("sender: a file that stays queued is sent from a 0600 copy in the mesh home; the agent's file may be deleted", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }], inline: async () => { throw new Error("failed status=413"); } });
+  const src = h.file("scratch.bin", Buffer.alloc(70_000, 9));
+  const want = sha(readFileSync(src));
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  h.put({ type: "send-file", to: B, path: src, ref: "w1" });
+  await until(() => h.state().queue[0]?.file?.waiting, 4000, "waiting copy");
+  const w = h.state().queue[0].file.waiting;
+  assert.equal(statSync(w).mode & 0o777, 0o600);
+  assert.ok(w.startsWith(join(h.dir, "files-waiting")));
+  rmSync(src); // the agent cleaned up its scratch folder
+  peer.fr[0].status = "online";
+  await until(() => h.sent().length === 1, 4000, "receipt");
+  assert.equal(h.sent()[0].delivery, "received"); assert.equal(h.sent()[0].sha256, want);
+  assert.equal(peer.calls.at(-1).bytes, 70_000);
+  assert.deepEqual(readdirSync(join(h.dir, "files-waiting")), [], "the copy is gone once the job ends");
+});
+
+test("sender: no room for another waiting file -> given up now, with the reason", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: [{ pubkey: B, status: "offline", protoVersion: 2 }], inline: async () => { throw new Error("failed status=413"); } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, sendFile: { inlineAckMs: 50, waitingMaxBytes: 100_000 } }).start();
+  h.put({ type: "send-file", to: B, path: h.file("a.bin", Buffer.alloc(60_000, 1)), ref: "c1" }, { type: "send-file", to: B, path: h.file("b.bin", Buffer.alloc(60_000, 2)), ref: "c2" });
+  await until(() => h.dead().length === 1, 4000, "dead letter");
+  assert.equal(h.dead()[0].ref, "c2");
+  assert.match(h.dead()[0].error, /over the mail server's limit .*cannot wait: the files already waiting take 0\.1 MB of 0\.1 MB/);
+  assert.equal(readdirSync(join(h.dir, "files-waiting")).length, 1);
+});
+
+test("sender: a result after the command stopped waiting goes into the agent's own inbox", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: [{ pubkey: B, name: "Noor", status: "offline", protoVersion: 2 }], inline: async () => { throw new Error("failed status=413"); } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  // wait -5: "the command stopped waiting" at once, so the test needs no 25 s
+  h.put({ type: "send-file", to: B, path: h.file("late.md", "x"), ref: "l1", wait: -5 }, { type: "send-file", to: B, path: join(h.dir, "gone.md"), ref: "l2", wait: -5 },
+    { type: "send-file", to: B, path: h.file("quick.md", "y"), ref: "l3" });
+  await until(() => h.dead().length === 1);
+  peer.fr[0].status = "online";
+  await until(() => h.sent().length === 2, 4000, "both receipts");
+  const notes = jsonl(join(h.dir, "inbox.jsonl"));
+  assert.equal(notes.length, 2, "nothing for a file whose command was still waiting");
+  assert.ok(notes.every((n) => n.from === "mesh" && n.via === "local"));
+  assert.ok(notes.some((n) => /^\[mesh\] NOT sent: "gone\.md" -> Noor B{44}: file not found: .* \(1 min after mesh send-file; a note from your own mesh daemon/.test(n.text)));
+  assert.ok(notes.some((n) => /^\[mesh\] received: "late\.md" -> Noor B{44}, by direct transfer/.test(n.text)));
 });

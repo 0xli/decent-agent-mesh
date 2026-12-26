@@ -254,7 +254,13 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
     tells it at once. Every inline try of one file carries the same delivery id, so a
     receiving SDK shows it once. A Beagle phone app always gets the inline file.
   - over the mail server's limit and the friend offline: the file stays queued and
-    goes by direct transfer the moment the friend is online.
+    goes by direct transfer the moment the friend is online. Later files to that friend
+    do not wait behind it.
+  A file that stays queued is sent from a copy in `files-waiting/` (0600, deleted when
+  the job ends), so the agent may delete its own file. At most 512 MB wait in all;
+  past that a file is given up at once with the reason. A result that comes after the
+  command stopped waiting (`NOT sent: …`, `received: …`, `left on the mail server: …`)
+  is written into this agent's own inbox as `{"from":"mesh","via":"local"}`.
   The command prints `received` (transfer complete, or the friend's client sent its
   receipt), `left on the mail server` (not received yet), `not sent yet: <why>` (exit
   2; `mesh status` lists files still waiting) or `NOT sent: <why>` (exit 1).
@@ -285,8 +291,11 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   before, only letters, digits, `_`, `.` and `-`, so "会议纪要.md" arrived as "_.md");
   control characters, right-to-left overrides and `<>:"|?*` are not, nor leading dots,
   and it is cut to 200 bytes keeping its extension. An existing file is never
-  replaced. The same file (sha256) from the same friend within a week is kept once
-  (0.4.8): a sender that tried a transfer and then the mail server leaves one file.
+  replaced. The same file (sha256) from the same friend again (0.4.8): within an hour it
+  is a copy of the same send (a sender that tried a transfer and then the mail server)
+  and is kept once, silently; later it was sent again on purpose, and the inbox gets
+  "sent again: the same file as <path>" without a second copy. Only while the kept file
+  still has those bytes: a file changed or deleted since does not count.
 - **A picture a Beagle group relays as text** (0.4.6), `Name: {"fileName":…,"data":"<base64>","type":"image"}`,
   is saved the same way. Its inbox line keeps `from` and `via`, with
   `text: "Name: [image] name (N bytes) saved to <path>"` and `file`. If the data is not

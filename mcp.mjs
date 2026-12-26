@@ -162,7 +162,7 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
           return { error: s?.via ? "files cannot be sent over an HTTPS session (mesh start --via)" : `the running daemon (agent-mesh ${s?.version ?? "0.4.7 or older"}) cannot send files this way; restart or update it (mesh restart)` };
         }
         const fileName = String(name || basename(path)).split(/[\\/]/).pop();
-        const [no] = await appendOutbox([{ type: "send-file", to, path, name: fileName }]);
+        const [no] = await appendOutbox([{ type: "send-file", to, path, name: fileName, wait: Math.ceil(receiptWaitMs / 1000) }]);
         const end = Date.now() + receiptWaitMs;
         for (;;) {
           const done = jsonl("sent.jsonl").find((r) => r.line === no);

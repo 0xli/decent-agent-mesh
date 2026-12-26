@@ -847,7 +847,7 @@ switch (cmd) {
     const wait = o.wait === undefined ? 20 : Number(o.wait);
     if (!Number.isFinite(wait) || wait < 0) { console.error("--wait needs a number of seconds"); process.exit(1); }
     const ref = randomBytes(6).toString("hex");
-    out({ type: "send-file", to, path, name, ref });
+    out({ type: "send-file", to, path, name, ref, wait });
     const who = `${friendName(to) ? `${friendName(to)} ` : ""}${to}`;
     const what = `"${name}" (${kb(st.size)})`;
     if (!(daemonPid() || foreignDaemon() || hostLock())) {

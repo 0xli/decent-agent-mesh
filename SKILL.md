@@ -115,7 +115,10 @@ So `mesh` commands are instant and safe to run in any turn.
   - `not sent yet …: <why>` — still queued (exit code 2); `mesh status` lists it;
   - `NOT sent: <why>` (exit code 1), and `not queued: …` when the running daemon is
     too old to send files (`mesh restart` after an update).
-  The same file is never kept twice by a receiver on 0.4.8 or later.
+  A file that has to wait is copied into the mesh home, so you may delete yours. If its
+  result comes after the command returned, your own inbox gets a line from `mesh`
+  (`[mesh] received: …` or `[mesh] NOT sent: … : <reason>`). A receiver on 0.4.8 or
+  later keeps a file that came both ways once.
 - Files friends send you land in `<home>/downloads/<time>-<name>` (names keep any
   script, spaces and emoji), each with a line in the inbox:
   `[kind] name (N bytes) saved to <path>`.

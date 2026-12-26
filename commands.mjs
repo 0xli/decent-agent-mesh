@@ -81,11 +81,22 @@ export function saveIncomingFile({ peer, home, from, name, data, type, via, log 
   if (!from || !data) return null;
   if (!isFriend(peer, from)) { log(`FILE from non-friend ${from} ignored (${safeFileName(name)})`); return null; }
   if (data.length > FILE_MAX) { log(`FILE from ${from} too large (${data.length} bytes) — not kept`); return null; }
-  // The same file from the same friend again (a sender that tried a transfer and then the mail
-  // server, or a re-sent offline copy): kept once.
+  // The same file from the same friend again. Within COPY_MS it is a copy of the same send (a
+  // sender that tried a transfer and then the mail server): kept once, nothing new to say. Later
+  // it was sent again on purpose: not stored twice, but the inbox says so and names the kept file.
+  // Either way only while the kept file still has these bytes (size and sha256); a file the agent
+  // has changed or deleted since does not count, and the fresh copy is kept.
   const sha = createHash("sha256").update(data).digest("hex");
-  const kept = keptBefore(home, from, sha);
-  if (kept) { log(`RECV-FILE ${from}: ${safeFileName(name)} ${data.length} bytes (${via}) is a copy of ${kept}; not kept again`); return kept; }
+  const kept = keptBefore(home, from, sha, data.length);
+  if (kept) {
+    const fresh = Date.now() - kept.at < COPY_MS;
+    rememberKept(home, from, sha, kept.path);
+    if (fresh) { log(`RECV-FILE ${from}: ${safeFileName(name)} ${data.length} bytes (${via}) is a copy of ${kept.path}; not kept again`); return kept.path; }
+    const kind = fileKind(name, type);
+    appendFileSync(join(home, "inbox.jsonl"), JSON.stringify({ ts: now(), from, text: `[${kind}] ${safeFileName(name)} (${data.length} bytes) sent again: the same file as ${kept.path}`, file: kept.path }) + "\n");
+    log(`RECV-FILE ${from}: ${safeFileName(name)} ${data.length} bytes (${via}) sent again; same as ${kept.path}`);
+    return kept.path;
+  }
   const { path, text, safe, kind } = keepFile({ home, name, data, type });
   rememberKept(home, from, sha, path);
   appendFileSync(join(home, "inbox.jsonl"), JSON.stringify({ ts: now(), from, text, file: path }) + "\n");
@@ -94,14 +105,20 @@ export function saveIncomingFile({ peer, home, from, name, data, type, via, log 
 }
 
 // Files kept from friends in the last week, by sender and sha256: <home>/.files.kept.json
-// {"<from>:<sha256>": {"at": ms, "path": "<path>"}}. Bounded; written atomically.
+// {"<from>:<sha256>": {"at": ms of the last arrival, "path": "<path>"}}. Bounded; written atomically.
 const KEPT = ".files.kept.json", KEPT_MS = 7 * 24 * 3600_000, KEPT_MAX = 2000;
+export const COPY_MS = 3600_000; // the same file again within an hour = a copy of the same send
 function readKept(home) {
   try { const o = JSON.parse(readFileSync(join(home, KEPT), "utf8")); return o && typeof o === "object" ? o : {}; } catch { return {}; }
 }
-function keptBefore(home, from, sha) {
+function keptBefore(home, from, sha, size) {
   const e = readKept(home)[`${from}:${sha}`];
-  return e && Date.now() - e.at < KEPT_MS && existsSync(e.path) ? e.path : null;
+  if (!e || !(Date.now() - e.at < KEPT_MS)) return null;
+  try {
+    if (statSync(e.path).size !== size) return null;
+    if (createHash("sha256").update(readFileSync(e.path)).digest("hex") !== sha) return null;
+  } catch { return null; }
+  return e;
 }
 function rememberKept(home, from, sha, path) {
   try {
