@@ -243,7 +243,7 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   restarts, so the receiving SDK shows a re-sent copy once.
 - Treat `outbox.jsonl` as append-only while the daemon runs. Run one daemon per
   identity.
-- **Files: `mesh send-file <userid> <path> [--name <name>] [--wait S]`** (0.4.8) writes
+- **Files: `mesh send-file <userid> <path> [--name <name>] [--wait S]`** (0.4.8; use 0.4.9: the 0.4.8 package lacks a file) writes
   `{"type":"send-file","to","path","name","ref"}` and waits for its result (default
   20 s). One command for every state the friend is in:
   - friend online (a JS peer): a direct transfer, keyed by the file's sha256 so a

@@ -477,3 +477,19 @@ test("status: today's files keep received and delivered apart", () => {
   assert.equal(fileSummary(lines, now), "1 received (phone app, kept), 2 DELIVERED, kept unconfirmed (agents: ask them), 1 on the mail server (24 h)");
   assert.equal(fileSummary(JSON.stringify({ ts, type: "send", delivery: "acked" }), now), "");
 });
+
+// 0.4.8 went to npm without files-send.mjs (not in package.json "files"): `mesh` could not
+// start. Every local module a packaged file imports must itself be packaged.
+test("package: every local module that a packaged file imports is in package.json files", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const files = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).files;
+  const missing = [];
+  for (const f of files.filter((f) => f.endsWith(".mjs") || f === "mesh")) {
+    const src = readFileSync(join(root, f), "utf8");
+    for (const m of src.matchAll(/(?:from\s+|import\(\s*)["'](\.\/[^"']+)["']/g)) {
+      const dep = join(dirname(f), m[1]).replace(/^\.\//, "");
+      if (!files.includes(dep)) missing.push(`${f} imports ${dep}`);
+    }
+  }
+  assert.deepEqual(missing, []);
+});
