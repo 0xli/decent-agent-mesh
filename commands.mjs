@@ -194,7 +194,14 @@ export function attachFileReceive({ peer, home, log = () => {} }) {
   // (peer >= 0.1.196): a failed save throws so the relay keeps it.
   peer.onInlineFile?.((evt) => save(evt.pubkey, evt.name, evt.data, evt.fileType, `inline ${evt.via}`, evt.via === "offline"));
   peer.onFile?.((offer) => {
-    if (!isFriend(peer, offer.friendId) || offer.size > FILE_MAX) { log(`FILE offer refused ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`); return; }
+    if (!isFriend(peer, offer.friendId) || offer.size > FILE_MAX) {
+      // Not calling acceptFile is not a refusal: an in-memory receive acknowledges the sender's
+      // re-offers, so the bytes come anyway and the sender is told every byte arrived (save()
+      // then drops them). Cancel it, so the sender sees the refusal.
+      try { peer.cancelFile?.(offer.friendId, offer.fileNumber, false); } catch {}
+      log(`FILE offer refused ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`);
+      return;
+    }
     try { peer.acceptFile(offer.friendId, offer.fileNumber); log(`FILE offer accepted ${offer.friendId} ${safeFileName(offer.name)} ${offer.size}`); }
     catch (e) { log(`FILE accept failed: ${e?.message ?? e}`); }
   });

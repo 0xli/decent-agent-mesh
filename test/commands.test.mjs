@@ -53,6 +53,7 @@ function fakePeer(impl = {}) {
     sendInlineFile: async (to, o) => { calls.push({ fn: "inline", to, name: o.name, fileType: o.fileType, bytes: Buffer.from(o.data).toString() }); return { delivery: "acked" }; },
     sendFile: (to, data, o) => { calls.push({ fn: "file", to, name: o.name, bytes: Buffer.from(data).toString() }); return "f00d"; },
     acceptFile: (id, n) => calls.push({ fn: "acceptFile", id, n }),
+    cancelFile: (id, n, sending) => calls.push({ fn: "cancelFile", id, n, sending }),
     dhtHealth: () => ({ nodes: 7 }),
     expressHealth: () => [{ node: "lens", fails: 0, lastOkMs: 1 }],
     sessionStatus: (id) => ({ established: id === B }),
@@ -334,4 +335,12 @@ test("node.mjs runs the canary check before the inbox and registers file receive
   assert.ok(onText > 0);
   assert.ok(src.indexOf("handleCanary(", onText) < src.indexOf('appendFileSync(P("inbox.jsonl")', onText));
   assert.ok(src.indexOf("attachFileReceive(") > 0 && src.indexOf("attachFileReceive(") < src.indexOf("await peer.start()"));
+});
+
+test("received files: an offer over the limit is cancelled, not just left unaccepted (the SDK would ack it anyway)", () => {
+  const h = home(); const peer = fakePeer(); const logs = [];
+  attachFileReceive({ peer, home: h.dir, log: (m) => logs.push(m) });
+  peer.handlers.offer({ friendId: B, fileNumber: 7, name: "huge.bin", size: FILE_MAX + 1 });
+  assert.deepEqual(peer.calls.filter((c) => /File$/.test(c.fn)), [{ fn: "cancelFile", id: B, n: 7, sending: false }]);
+  assert.ok(logs.some((l) => /^FILE offer refused /.test(l)));
 });
