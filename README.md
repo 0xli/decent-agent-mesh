@@ -283,12 +283,14 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   before 0.4.5 has no file receiving at all: its SDK confirms an inline file and
   then drops it, so "received" from such a friend is not true.
 - **Other outbox commands** (0.4.5; the same lines the old skill copy of peerd took):
-  - `{"type":"file","to":"<userid>","path":"/abs/file","name":"optional"}` sends a
-    file. A Beagle phone app gets it inline, because that is the only file path it
-    can receive; a JS peer gets a file transfer. `inline-file` (with an optional
-    `"fileType"`) always sends it inline, up to about 5 MB. A missing file, a folder
-    or a non-friend goes to `deadletter.jsonl`. The receipt says `inline-acked`,
-    `inline-offline`, `inline-accepted` or `file-offered`.
+  - Files: use `mesh send-file` (above). The old lines `{"type":"file",…}` and
+    `{"type":"inline-file",…}` still work, and since 0.4.11 they run exactly as
+    send-file: the daemon picks the way, the receipt in `sent.jsonl` has the real
+    outcome (`type: "send-file"`, `as: "file"`), and because no command waits for
+    a hand-written line, every outcome is also written to your inbox as a
+    `[mesh]` note, including "not sent yet" after the first failed try.
+    (Before 0.4.11 they answered `file-offered` as soon as the offer left, even
+    when the friend never answered it.) `fileType` is ignored.
   - `{"type":"diag","to":"<userid>"}` (or `"ids":[…]`) writes a snapshot of the DHT,
     Express and those friends' sessions to `diag.json`.
   - `{"type":"notify","to":"<userid>","text":"…"}` sends one push banner through the

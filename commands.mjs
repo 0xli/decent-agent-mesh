@@ -1,8 +1,7 @@
 // commands.mjs — the daemon features that lived only in the hand-kept skill copy of
 // peerd (~/.claude/skills/agent-mesh/peerd.mjs, 0.1.0), ported so that copy can retire:
 //
-//   outbox commands  {"type":"file","to":"<userid>","path":"/abs/file","name":"optional"}
-//                    {"type":"inline-file","to":"<userid>","path":"/abs/file","name":"optional","fileType":"audio|image|text|unknown"}
+//   outbox commands  ("file" / "inline-file" lines run as send-file since 0.4.11: files-send.mjs)
 //                    {"type":"diag","to":"<userid>"} or {"type":"diag","ids":["<userid>",…]}  -> diag.json
 //                    {"type":"notify","to":"<userid>","text":"…"}  one APNs/FCM banner via the push gateway
 //   received files   inline (iOS/Android) and transfers (JS peers) -> <home>/downloads/ + an inbox line;
@@ -224,34 +223,6 @@ export function handleCanary({ peer, home, msg, log = () => {} }) {
     return true;
   }
   return false;
-}
-
-/** file / inline-file: send the file at cmd.path to one friend. Returns the delivery. */
-export async function sendFileCommand({ peer, cmd, to, log = () => {} }) {
-  if (!cmd.path) throw permanent("file command has no path");
-  let st;
-  try { st = statSync(cmd.path); } catch { throw permanent(`file not found: ${cmd.path}`); }
-  if (!st.isFile()) throw permanent(`not a file: ${cmd.path}`);
-  if (st.size > FILE_MAX) throw permanent(`file too large (${st.size} bytes, max ${FILE_MAX})`);
-  if (!isFriend(peer, to)) throw permanent(`Not a friend: ${to}`);
-  const data = new Uint8Array(readFileSync(cmd.path));
-  const name = cmd.name || basename(cmd.path);
-  const inline = cmd.type === "inline-file" || (typeof peer.isNativeFriend === "function" && peer.isNativeFriend(to));
-  // A `mesh start --via` session reaches its peer over HTTPS and has no file calls.
-  if (typeof (inline ? peer.sendInlineFile : peer.sendFile) !== "function") throw permanent(`${cmd.type}: files cannot be sent on this connection (mesh start --via)`);
-  if (inline) {
-    const fileType = cmd.fileType || (/\.(wav|mp3|m4a|aac|ogg|flac)$/i.test(name) ? "audio" : /\.(png|jpe?g|gif|webp)$/i.test(name) ? "image" : "unknown");
-    let r;
-    try { r = await peer.sendInlineFile(to, { name, data, fileType }); }
-    catch (e) { if (/too large/i.test(String(e?.message))) throw permanent(e.message); throw e; }
-    const delivery = r?.delivery ?? "sent";
-    log(`INLINE-FILE-SENT ${to}: ${name} ${data.length} [${delivery}]`);
-    return `inline-${delivery}`;
-  }
-  const fileId = peer.sendFile(to, data, { name });
-  if (!fileId) throw new Error(`sendFile returned no transfer for ${to} (no free slot, or offline)`);
-  log(`FILE-SENT ${to}: ${name} ${data.length} id=${fileId}`);
-  return "file-offered";
 }
 
 /** diag: a read-only snapshot of the DHT, Express and the named friends -> <home>/diag.json. */

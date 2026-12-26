@@ -108,53 +108,7 @@ test("notify: no push gateway -> deadletter at once", async () => {
   assert.match(h.dead()[0].error, /no push gateway/);
 });
 
-// ---- file / inline-file -----------------------------------------------------------------
-
-test("file and inline-file: the hand copy's command lines are sent as they are", async () => {
-  const h = home(); const peer = fakePeer();
-  const f = join(h.dir, "report.txt"); writeFileSync(f, "hello file");
-  const v = join(h.dir, "note.m4a"); writeFileSync(v, "voice");
-  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
-  // Exactly the shapes in mac-dev's outbox.jsonl (the 18 file lines).
-  h.put(
-    `{"type":"file","to":"${B}","path":"${f}"}`,
-    `{"type":"file","to":"${B}","path":"${f}","name":"renamed.txt"}`,
-    `{"type":"inline-file","to":"${B}","path":"${v}","name":"memo.m4a"}`,
-    `{"type":"file","to":"${N}","path":"${v}"}`, // a phone app sees only inline files
-  );
-  await until(() => h.sent().length === 4, 4000, "4 receipts");
-  // Different recipients run in parallel; lines to one recipient keep their order.
-  const calls = peer.calls.filter((c) => c.fn === "file" || c.fn === "inline");
-  assert.deepEqual(calls.map((c) => [c.fn, c.to, c.name, c.bytes, c.fileType]).sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)), [
-    ["file", B, "report.txt", "hello file", undefined],
-    ["file", B, "renamed.txt", "hello file", undefined],
-    ["inline", B, "memo.m4a", "voice", "audio"],
-    ["inline", N, "note.m4a", "voice", "audio"],
-  ]);
-  assert.deepEqual(h.sent().sort((a, b) => a.line - b.line).map((r) => r.delivery), ["file-offered", "file-offered", "inline-acked", "inline-acked"]);
-});
-
-test("file: a missing path, a folder or a non-friend goes to deadletter once, not retried", async () => {
-  const h = home(); const peer = fakePeer();
-  const f = join(h.dir, "a.txt"); writeFileSync(f, "a");
-  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
-  h.put({ type: "file", to: B, path: join(h.dir, "nope.bin") }, { type: "file", to: B, path: h.dir }, { type: "file", to: X, path: f }, { type: "file", to: B });
-  await until(() => h.dead().length === 4);
-  await sleep(300);
-  assert.equal(peer.calls.filter((c) => c.fn === "file" || c.fn === "inline").length, 0);
-  assert.deepEqual(h.dead().sort((a, b) => a.line - b.line).map((d) => d.error.split(":")[0]), ["file not found", "not a file", "Not a friend", "file command has no path"]);
-});
-
-test("file: on a `mesh start --via` connection (no file calls) it is refused, not retried", async () => {
-  const h = home(); const f = join(h.dir, "a.txt"); writeFileSync(f, "a");
-  const p = fakePeer(); delete p.sendFile; delete p.sendInlineFile; delete p.sessionStatus;
-  createOutbox({ peer: p, home: h.dir, hasExpress: true, ...fast }).start();
-  h.put({ type: "file", to: B, path: f }, { type: "diag", to: B });
-  await until(() => h.dead().length === 2);
-  const dead = h.dead().sort((a, b) => a.line - b.line);
-  assert.match(dead[0].error, /cannot be sent on this connection/);
-  assert.match(dead[1].error, /not available on this connection/);
-});
+// file / inline-file lines run as send-file since 0.4.11: test/send-file.test.mjs.
 
 // ---- diag -------------------------------------------------------------------------------
 

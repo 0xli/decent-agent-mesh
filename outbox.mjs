@@ -24,7 +24,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { diagCommand, notifyCommand, sendFileCommand } from "./commands.mjs";
+import { diagCommand, notifyCommand } from "./commands.mjs";
 import { dropWaitingCopy, sendFileAnyWay } from "./files-send.mjs";
 
 // The command types this outbox runs. The daemon writes them into status.json ("commands"), and
@@ -184,6 +184,10 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   }
   save();
 
+  // The old "file" / "inline-file" lines, still written by hand, run as send-file (0.4.11): the
+  // same waiting, outcome and notes. Before, they counted as done once the offer left, and a
+  // receiver that never answered left the agent believing the file had gone (feedback#315).
+  const asSendFile = (cmd) => cmd.type === "file" || cmd.type === "inline-file" ? { ...cmd, type: "send-file", as: cmd.type } : cmd;
   const userOf = (cmd) => { try { return toUserid(String(cmd.to ?? "")); } catch { return String(cmd.to ?? ""); } };
   // A push banner and a diag snapshot never wait behind texts to the same friend (a backing-off
   // send to an offline friend would hold them), so they get their own lane.
@@ -213,6 +217,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       let cmd;
       try { cmd = JSON.parse(lines[line]); } catch { deadLetter({ line, raw: lines[line] }, "not valid JSON"); continue; }
       if (!cmd || typeof cmd !== "object") { deadLetter({ line, raw: lines[line] }, "not a command object"); continue; }
+      cmd = asSendFile(cmd);
       const job = { line, cmd, key: keyOf(cmd), attempts: 0, firstAt: Date.now(), nextAt: 0 };
       if (cmd.type === "send" || cmd.type === "send-file") job.deliveryId = newDeliveryId();
       state.queue.push(job);
@@ -236,7 +241,10 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
         return "accepted";
       case "file":
       case "inline-file":
-        return sendFileCommand({ peer, cmd, to: job.key, log });
+        // Queued by a daemon before 0.4.11: run it the new way now.
+        job.cmd = asSendFile(cmd);
+        job.deliveryId ??= newDeliveryId();
+        return sendFileAnyWay({ peer, cmd: job.cmd, job, to: userOf(job.cmd), hasExpress, home, cfg: cfg.sendFile, log });
       case "send-file":
         return sendFileAnyWay({ peer, cmd, job, to: userOf(cmd), hasExpress, home, cfg: cfg.sendFile, log });
       case "diag":
@@ -257,7 +265,8 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   // agent is told in its own inbox, or it would never learn that the file was sent or given up.
   function lateFileNotice(job, text) {
     if (job.cmd.type !== "send-file") return;
-    const waited = (Number.isFinite(Number(job.cmd.wait)) ? Number(job.cmd.wait) : 20) * 1000 + 5000;
+    // A hand-written outbox line has no command waiting for its result: always told.
+    const waited = job.cmd.as ? 0 : (Number.isFinite(Number(job.cmd.wait)) ? Number(job.cmd.wait) : 20) * 1000 + 5000;
     if (Date.now() - job.firstAt < waited) return;
     let who = String(job.cmd.to);
     try { const f = peer.friends().find((x) => x.pubkey === userOf(job.cmd) || x.userid === userOf(job.cmd)); if (f?.name) who = `${f.name} ${who}`; } catch {}
@@ -265,7 +274,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     const mins = Math.max(1, Math.round((Date.now() - job.firstAt) / 60_000));
     try {
       appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: iso(), from: "mesh", via: "local",
-        text: `[mesh] ${text.replace("%f", `"${name}" -> ${who}`)} (${mins} min after mesh send-file; a note from your own mesh daemon, not a message from a friend)` }) + "\n");
+        text: `[mesh] ${text.replace("%f", `"${name}" -> ${who}`)} (${mins} min after ${job.cmd.as ? `your outbox "${job.cmd.as}" line` : "mesh send-file"}; a note from your own mesh daemon, not a message from a friend)` }) + "\n");
     } catch (e) { log(`inbox note failed: ${e.message}`); }
   }
 
@@ -284,6 +293,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       const receipt = { ts: iso(), line: job.line, type: job.cmd.type, to: job.cmd.to, delivery, ...extra, attempts: job.attempts };
       if (job.deliveryId) receipt.deliveryId = job.deliveryId;
       if (job.cmd.ref) receipt.ref = job.cmd.ref;
+      if (job.cmd.as) receipt.as = job.cmd.as;
       if (job.file?.tried?.length) receipt.tried = job.file.tried;
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
       lateFileNotice(job, delivery === "received" ? `received: %f, ${extra.via === "transfer" ? "by direct transfer" : `their client confirmed it (${extra.via})`}`
@@ -306,6 +316,11 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       } else {
         const wait = backoff(job.attempts);
         job.nextAt = Date.now() + wait;
+        // An outbox "file" line: nobody waits on a command for it, so say once that it has not gone.
+        if (job.cmd.as && !job.toldWaiting) {
+          job.toldWaiting = true;
+          lateFileNotice(job, `not sent yet: %f: ${msg}; still trying (for up to ${Math.round(cfg.giveUpMs / 3600_000)} h), and another note when it ends`);
+        }
         log(`RETRY ${label(job)} in ${(wait / 1000).toFixed(1)}s${job.waitOnline ? " or when the friend comes online" : ""} (attempt ${job.attempts} failed: ${msg})`);
       }
     } finally {

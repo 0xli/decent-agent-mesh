@@ -549,3 +549,55 @@ test("cli: delivered to a program that saves files says so, and kept stays uncon
     JSON.stringify({ ref: cmd.ref, type: "send-file", delivery: "delivered", kept: "unconfirmed", saves: "yes", program: "agent-mesh-0.4.11", via: "transfer" }) + "\n"));
   assert.match(t.stdout, /^delivered, kept UNCONFIRMED: "q\.md" .*Their program \(agent-mesh-0\.4\.11\) saves the files it receives; kept is confirmed only when they confirm/);
 });
+
+// ---- the old "file" / "inline-file" outbox lines (0.4.11: run as send-file) ------------------
+
+test("old file / inline-file lines run as send-file: the true outcome and a note, never 'file-offered'", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: [{ pubkey: B, userid: B, name: "Ada", status: "online", protoVersion: 2 }, { pubkey: N, userid: N, status: "online", platform: "ios" }] });
+  const f = h.file("report.txt", "hello file"), v = h.file("note.m4a", "voice");
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  // Exactly the shapes agents still write by hand.
+  h.put({ type: "file", to: B, path: f }, { type: "file", to: B, path: f, name: "renamed.txt" },
+    { type: "inline-file", to: N, path: v, name: "memo.m4a", fileType: "audio" });
+  await until(() => h.sent().length === 3, 4000, "3 receipts");
+  const sent = h.sent().sort((a, b) => a.line - b.line);
+  assert.deepEqual(sent.map((r) => [r.type, r.as, r.delivery]),
+    [["send-file", "file", "delivered"], ["send-file", "file", "delivered"], ["send-file", "inline-file", "received"]]);
+  assert.ok(!sent.some((r) => /offered/.test(r.delivery)));
+  assert.deepEqual(peer.calls.filter((c) => c.fn === "transfer").map((c) => c.name), ["report.txt", "renamed.txt"]);
+  // Nobody waits on a command for a hand-written line, so every outcome is told in the inbox.
+  const notes = jsonl(join(h.dir, "inbox.jsonl"));
+  assert.equal(notes.length, 3);
+  assert.ok(notes.some((n) => /^\[mesh\] delivered \(kept: unconfirmed\): "renamed\.txt" -> Ada B{44}.*after your outbox "file" line; a note from your own mesh daemon/.test(n.text)));
+  assert.ok(notes.some((n) => /^\[mesh\] received: "memo\.m4a" -> N{44}.*after your outbox "inline-file" line/.test(n.text)));
+});
+
+test("old file line, the receiver never answers the offer: the agent is told it has not gone, and again when it ends", async () => {
+  const h = home();
+  const peer = fakePeer({ transfer: () => "no-response", inline: async () => { throw new Error("failed status=413"); } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 50, retryMaxMs: 50, giveUpMs: 600 }).start();
+  h.put({ type: "file", to: B, path: h.file("video.mp4", bigForInline()) });
+  const notes = () => jsonl(join(h.dir, "inbox.jsonl"));
+  await until(() => notes().length >= 1, 4000, "the first note");
+  assert.match(notes()[0].text, /^\[mesh\] not sent yet: "video\.mp4" -> B{44}: .*still trying \(for up to 0 h\), and another note when it ends .*your outbox "file" line/);
+  assert.equal(h.sent().length, 0, "no receipt that says it went");
+  await until(() => h.dead().length === 1, 4000, "dead letter");
+  assert.match(h.dead()[0].error, /^gave up after \d+ attempts/);
+  await until(() => notes().length === 2, 2000, "the closing note");
+  assert.match(notes()[1].text, /^\[mesh\] NOT sent: "video\.mp4" -> B{44}: gave up after/);
+  assert.equal(h.sent().length, 0);
+});
+
+test("old file lines that cannot work: a dead letter at once, with the reason, and a note", async () => {
+  const h = home(), peer = fakePeer();
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  const X = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"; // not a friend
+  h.put({ type: "file", to: B, path: join(h.dir, "nope.bin") }, { type: "file", to: B, path: h.dir }, { type: "file", to: B },
+    { type: "inline-file", to: X, path: h.file("a.txt", "a") });
+  await until(() => h.dead().length === 4);
+  await sleep(200);
+  assert.equal(peer.calls.length, 0);
+  assert.deepEqual(h.dead().sort((a, b) => a.line - b.line).map((d) => d.error.split(":")[0]), ["file not found", "not a file", "send-file has no path", "Not a friend"]);
+  assert.equal(jsonl(join(h.dir, "inbox.jsonl")).filter((n) => /^\[mesh\] NOT sent: /.test(n.text)).length, 4);
+});
