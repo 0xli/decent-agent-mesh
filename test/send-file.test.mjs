@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createOutbox as create, OUTBOX_COMMANDS, fileSummary } from "../outbox.mjs";
-import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS } from "../files-send.mjs";
+import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS, PHONE_FILE_MAX } from "../files-send.mjs";
 import { safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
@@ -39,7 +39,7 @@ const fast = { tickMs: 20, retryBaseMs: 100, retryMaxMs: 400, sendFile: { inline
 
 // A peer double. transfer(): what our direct transfer does ("complete", a cancel reason, or null
 // for no slot); inline(): what sendTextUntilAck does. Both are called once per attempt.
-function fakePeer({ friends, transfer = () => "complete", inline = async () => ({ delivery: "offline" }) } = {}) {
+function fakePeer({ friends, transfer = () => "complete", inline = async () => ({ delivery: "offline" }), phoneInline = async () => ({ delivery: "acked" }) } = {}) {
   const calls = [], on = {};
   const fr = friends ?? [{ pubkey: B, userid: B, status: "online", protoVersion: 2 }];
   return {
@@ -61,7 +61,7 @@ function fakePeer({ friends, transfer = () => "complete", inline = async () => (
       return o.fileId;
     },
     async sendTextUntilAck(to, text, o) { calls.push({ fn: "inline", to, text, deliveryId: o?.deliveryId }); return inline(to, text, o); },
-    async sendInlineFile(to, o) { calls.push({ fn: "native-inline", to, name: o.name }); return { delivery: "acked" }; },
+    async sendInlineFile(to, o) { calls.push({ fn: "native-inline", to, name: o.name }); return phoneInline(to, o); },
     sendText: async () => ({ delivery: "acked" }),
   };
 }
@@ -660,4 +660,111 @@ test("old file lines that cannot work: a dead letter at once, with the reason, a
   assert.equal(peer.calls.length, 0);
   assert.deepEqual(h.dead().sort((a, b) => a.line - b.line).map((d) => d.error.split(":")[0]), ["file not found", "not a file", "send-file has no path", "Not a friend"]);
   assert.equal(jsonl(join(h.dir, "inbox.jsonl")).filter((n) => /^\[mesh\] NOT sent: /.test(n.text)).length, 4);
+});
+
+// feedback#362: an ~8 MB file to a phone. The mail server refused it (413) while the phone was
+// offline; when the phone came online the job was woken and failed 30 ms later with "over the
+// mail server's limit", because that refusal also held back the live message. Made-up IDs only.
+const PHONE = (status) => [{ pubkey: N, userid: N, status, platform: "ios", appVersion: "beagle-1.8.66" }];
+const refused = () => { throw new Error("express POST lens.beagle.chat:443 failed status=413"); };
+
+test("#362 phone offline, mail server 413; the phone comes online: sent live, once", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: PHONE("offline"), phoneInline: async () => (peer.fr[0].status === "online" ? { delivery: "acked" } : refused()) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  h.put({ type: "send-file", to: N, path: h.file("video.mp4", Buffer.alloc(3_000_000, 1)), ref: "p1" });
+  await until(() => h.state().queue[0]?.lastError, 4000, "first attempt");
+  const job = h.state().queue[0];
+  assert.match(job.lastError, /over the mail server's limit .*kept until the friend is online, then sent live/);
+  assert.equal(job.file.overLimit, true);
+  assert.equal(job.waitOnline, true);
+  await sleep(200);
+  assert.equal(peer.calls.length, 1, "no second upload while the phone is offline");
+  peer.fr[0].status = "online";
+  await until(() => h.sent().length === 1, 4000, "receipt after the phone came online");
+  assert.equal(h.sent()[0].via, "live"); assert.equal(h.sent()[0].delivery, "received");
+  await sleep(200);
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["native-inline", "native-inline"], "one upload refused, one live send: nothing more");
+});
+
+test("#362 a job queued by the old daemon (flag set, woken and refused while online) goes out after the update", async () => {
+  const h = home();
+  const peer = fakePeer({ friends: PHONE("offline"), phoneInline: async () => (peer.fr[0].status === "online" ? { delivery: "acked" } : refused()) });
+  const ob = createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 });
+  ob.start();
+  h.put({ type: "send-file", to: N, path: h.file("old.mp4", Buffer.alloc(3_000_000, 2)), ref: "p2" });
+  await until(() => h.state().queue[0]?.lastError, 4000, "first attempt");
+  ob.stop();
+  // What 0.4.12 left at 03:58: the wake attempt ran with the phone online and failed on the flag.
+  const st = h.state();
+  // Its back-off (at most 5 min) has run out by the time the new daemon reads it.
+  Object.assign(st.queue[0], { friendWasOnline: true, waitOnline: true, nextAt: Date.now() - 1,
+    lastError: "over the mail server's limit (3000000 bytes); kept until the friend is online for a direct transfer" });
+  assert.equal(st.queue[0].file.overLimit, true);
+  writeFileSync(join(h.dir, ".outbox.state.json"), JSON.stringify(st));
+  peer.fr[0].status = "online";
+  // The new daemon starts: the phone is online, so the next try is live.
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  await until(() => h.sent().length === 1, 4000, "sent after the update");
+  assert.equal(h.sent()[0].via, "live");
+});
+
+test("#362 phone 'online' but no live session: the mail server refuses the fallback -> waits for the next time online, no loop of uploads", async () => {
+  const h = home();
+  let liveSession = false;
+  const peer = fakePeer({ friends: PHONE("online"), phoneInline: async () => (liveSession ? { delivery: "acked" } : refused()) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 30, retryMaxMs: 30 }).start();
+  h.put({ type: "send-file", to: N, path: h.file("clip.mp4", Buffer.alloc(3_000_000, 3)), ref: "p3" });
+  await until(() => h.state().queue[0]?.lastError, 4000, "first attempt");
+  const job = h.state().queue[0];
+  assert.match(job.lastError, /looked online, but the live send did not get through and the mail server refused it .*kept until the friend is next online/);
+  assert.equal(job.waitNextOnline, true);
+  await sleep(300);
+  assert.equal(peer.calls.length, 1, "no new upload while the phone stays 'online'");
+  assert.match(run(h.dir, ["status"]).stdout, /kept until the friend is next online/);
+  peer.fr[0].status = "offline";
+  await sleep(150);
+  assert.equal(peer.calls.length, 1, "nor while it is offline");
+  liveSession = true; peer.fr[0].status = "online";
+  await until(() => h.sent().length === 1, 4000, "sent when the phone is back");
+  assert.equal(h.sent()[0].via, "live");
+  assert.equal(peer.calls.length, 2);
+  assert.equal(h.dead().length, 0);
+});
+
+test("#362 phone online, the live send breaks off (no 413): stays queued and is tried again, never a dead letter", async () => {
+  const h = home();
+  let n = 0;
+  const peer = fakePeer({ friends: PHONE("online"), phoneInline: async () => { if (n++ === 0) throw new Error("fetch failed"); return { delivery: "acked" }; } });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("b.mp4", Buffer.alloc(100_000, 4)), ref: "p4" });
+  await until(() => h.sent().length === 1, 4000, "sent on the next try");
+  assert.equal(peer.calls.length, 2);
+  assert.equal(h.dead().length, 0);
+});
+
+test("#362 a file past one message to a phone: refused at once as too large for a phone, not 'kept until the friend is online'", async () => {
+  for (const status of ["online", "offline"]) {
+    const h = home(), peer = fakePeer({ friends: PHONE(status) });
+    createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+    h.put({ type: "send-file", to: N, path: h.file("long.mp4", Buffer.alloc(PHONE_FILE_MAX + 1024, 5)), ref: "p5" });
+    await until(() => h.dead().length === 1, 4000, `dead letter (${status})`);
+    assert.match(h.dead()[0].error, /^too large for a phone: 12 MB .*at most about 12 MB; it cannot take a direct transfer/);
+    assert.equal(peer.calls.length, 0, "nothing uploaded");
+  }
+});
+
+test("#362 while a long live send runs, mesh status says what is going on (saved during the send)", async () => {
+  const h = cliHome();
+  writeFileSync(join(h.dir, "friends.json"), JSON.stringify([{ pubkey: N, userid: N, name: "Pat", status: "online" }]));
+  let finish;
+  const peer = fakePeer({ friends: PHONE("online"), phoneInline: () => new Promise((r) => { finish = () => r({ delivery: "acked" }); }) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("v.mp4", Buffer.alloc(3_000_000, 6)), ref: "p6" });
+  await until(() => finish, 4000, "live send started");
+  await until(() => h.state().queue[0]?.file?.now?.way === "live", 2000, "progress saved");
+  assert.match(run(h.dir, ["status"]).stdout, /"v\.mp4" \(2\.9 MB\) -> Pat: sending now \(live message, 3\.8 MB; waiting for the friend's phone to confirm it; attempt 1, \d+ s\)/);
+  finish();
+  await until(() => h.sent().length === 1, 4000, "receipt");
+  assert.equal(h.sent()[0].via, "live");
 });

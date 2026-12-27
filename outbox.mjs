@@ -246,9 +246,9 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
         // Queued by a daemon before 0.4.11: run it the new way now.
         job.cmd = asSendFile(cmd);
         job.deliveryId ??= newDeliveryId();
-        return sendFileAnyWay({ peer, cmd: job.cmd, job, to: userOf(job.cmd), hasExpress, home, cfg: cfg.sendFile, log });
+        return sendFileAnyWay({ peer, cmd: job.cmd, job, to: userOf(job.cmd), hasExpress, home, cfg: cfg.sendFile, log, progress: save });
       case "send-file":
-        return sendFileAnyWay({ peer, cmd, job, to: userOf(cmd), hasExpress, home, cfg: cfg.sendFile, log });
+        return sendFileAnyWay({ peer, cmd, job, to: userOf(cmd), hasExpress, home, cfg: cfg.sendFile, log, progress: save });
       case "diag":
         return diagCommand({ peer, home, cmd, log });
       case "notify":
@@ -355,12 +355,19 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
         if (job.cmd.type !== "send" || now - job.lastAttemptAt < cfg.pipelineAfterMs || perKey.get(job.key) >= cfg.maxPerFriend) held.add(job.key);
         continue;
       }
-      const wake = job.waitOnline && !job.friendWasOnline && isOnline(userOf(job.cmd));
+      let wake = job.waitOnline && !job.friendWasOnline && isOnline(userOf(job.cmd));
+      // A file whose live try found no live session (the mail server refused the fallback) waits
+      // for the friend's NEXT time online: seen offline, then online. No back-off retries meanwhile.
+      if (job.waitNextOnline) {
+        const on = isOnline(userOf(job.cmd));
+        if (!on) job.sawOffline = true;
+        wake = on && job.sawOffline === true;
+      }
       // At most one new start per recipient per tick; a backing-off line holds the rest. A file
       // that only waits for the friend to come online does not: a later, smaller file can still
       // go through the mail server meanwhile.
       if (!(job.cmd.type === "send-file" && job.waitOnline && !wake)) held.add(job.key);
-      if ((job.nextAt > now && !wake) || total >= cfg.maxParallel) continue;
+      if (((job.nextAt > now || job.waitNextOnline) && !wake) || total >= cfg.maxParallel) continue;
       if (wake) log(`WAKE ${label(job)}: the friend is online`);
       total += 1;
       perKey.set(job.key, (perKey.get(job.key) ?? 0) + 1);

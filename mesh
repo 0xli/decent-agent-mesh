@@ -267,10 +267,15 @@ function waitingWhy(job) {
   if (!job) return "the daemon has not read it yet";
   if (job.runningSince) {
     const tried = job.file?.tried ?? [];
-    const how = tried.at(-1) === "inline" ? "inline, waiting for the receipt" : tried.length ? "direct transfer" : "starting";
+    const now = job.file?.now;
+    const how = now?.way === "live" ? `live message, ${kb(now.bytes)}; waiting for the friend's ${job.file?.phone ? "phone" : "program"} to confirm it`
+      : now?.way === "mail-server" ? `uploading ${kb(now.bytes)} to the mail server`
+      : now?.way === "transfer" ? "direct transfer"
+      : tried.at(-1) === "inline" ? "inline, waiting for the receipt" : tried.length ? "direct transfer" : "starting";
     return `sending now (${how}; attempt ${job.attempts}, ${Math.round((Date.now() - job.runningSince) / 1000)} s)${job.lastError ? `; last try: ${job.lastError}` : ""}`;
   }
   if (!job.attempts) return "not tried yet";
+  if (job.waitNextOnline) return `${job.lastError ?? "kept until the friend is next online"}${job.sawOffline ? " (the friend has been offline since; it goes when the friend is back)" : ""}`;
   if (job.lastError) return job.lastError;
   const tried = job.file?.tried ?? [];
   return tried.includes("inline") ? "going out inline, waiting for the receipt" : tried.includes("transfer") ? "direct transfer in progress" : "being sent";

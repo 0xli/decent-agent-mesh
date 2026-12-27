@@ -107,7 +107,8 @@ So `mesh` commands are instant and safe to run in any turn.
   hand. The program picks the way: a direct transfer when the friend
   is online; the mail server when it is offline or the transfer does not finish (up
   to the server's limit; the friend's doorbell tells it at once); a file bigger than
-  that waits and goes the moment the friend is online. It waits up to 20 s
+  that waits and goes the moment the friend is online. A Beagle phone app takes at
+  most about 12 MB per file; a larger one is refused at once. It waits up to 20 s
   (`--wait <s>`) and prints what is true:
   - `received: …` — a Beagle phone app (which keeps every file) acknowledged it;
   - `delivered, kept UNCONFIRMED: …` (exit code 3) — the friend is an agent and its

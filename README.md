@@ -289,11 +289,17 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
     tells it at once. Every inline try of one file carries the same delivery id, so a
     receiving SDK shows it once. A Beagle phone app always gets the inline file.
   - over the mail server's limit and the friend offline: the file stays queued and
-    goes by direct transfer the moment the friend is online. Later files to that friend
-    do not wait behind it. The mail server says "too large" (413) only after the whole
-    upload, so its first refusal is kept in `mail-limit.json` (0600) for 24 h: a later
-    file at least that large is not uploaded again and waits for a direct transfer at
-    once (from 0.4.12).
+    goes the moment the friend is online: by direct transfer to a JS peer, as a live
+    message to a phone app. Later files to that friend do not wait behind it. The mail
+    server says "too large" (413) only after the whole upload, so its first refusal is
+    kept in `mail-limit.json` (0600) for 24 h: a later file at least that large is not
+    uploaded again and waits for the friend at once (from 0.4.12). That limit is the
+    mail server's only: it never holds back a live message (from 0.4.13).
+  - a phone app takes a file only as one message, at most about 12 MB of file: a larger
+    one is refused at once as too large for a phone. If a phone looks online but has no
+    live connection, the SDK posts the file to the mail server instead; when that is
+    refused, the file waits for the phone's next time online (offline, then back), so
+    the same upload is not repeated while it stays "online".
   A file that stays queued is sent from a copy in `files-waiting/` (0600, deleted when
   the job ends), so the agent may delete its own file. At most 512 MB wait in all;
   past that a file is given up at once with the reason. A result that comes after the

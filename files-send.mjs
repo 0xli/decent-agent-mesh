@@ -13,8 +13,13 @@
 //      (the friend's text ACK) within inlineAckMs = received; otherwise it is on the mail server.
 //   3. over the mail server's limit (it answers 413, or the envelope is past the hard 16 MiB) and
 //      the friend not online -> the job stays queued and is run again as soon as the friend is
-//      online (outbox.mjs), for a direct transfer.
-//   A Beagle phone app (native friend) cannot take a transfer: inline only (peer.sendInlineFile).
+//      online (outbox.mjs): a direct transfer, or the live inline message. The limit is the mail
+//      server's only; it never holds back a live message (feedback#362).
+//   A Beagle phone app (native friend) cannot take a transfer: inline only (peer.sendInlineFile),
+//   so at most one message (MAIL_HARD_MAX); a larger file is refused at once as too large for a phone.
+//   When a "live" try finds no live session, the SDK posts to the mail server instead; if that is
+//   refused (413) the job waits until the friend has been offline and is back (job.waitNextOnline),
+//   so the same megabytes are not uploaded again and again while the friend stays "online".
 //
 // One file, not two: every inline attempt of a job carries the same delivery id, so a receiving
 // SDK shows it once however often it went out (live and mail server). A transfer followed by an
@@ -38,6 +43,10 @@ export const SEND_FILE_DEFAULTS = {
 // The mail server never takes a message over 16 MiB - 4 KiB of plaintext (express offline_limits
 // HARD_PLUS_MAX); free senders get 5 MiB. Past the hard cap nothing is posted at all.
 export const MAIL_HARD_MAX = 16 * 1024 * 1024 - 4 * 1024;
+// A live message carries at most 16 MiB (peer's CARRIER_MAX_APP_BULKMSG_LEN); MAIL_HARD_MAX, 4 KiB
+// less, is used as the one cap for every message, live or stored. A phone app takes a file only as
+// one message, so it gets at most about 12 MB of file.
+export const PHONE_FILE_MAX = Math.floor((MAIL_HARD_MAX - 512) * 3 / 4);
 
 const permanent = (message) => Object.assign(new Error(message), { permanent: true });
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -141,14 +150,14 @@ function transfers(peer) {
  * Throws to be retried (job.waitOnline set: retried as soon as the friend is online), or with
  * .permanent never.
  */
-export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg: over = {}, log = () => {} }) {
+export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg: over = {}, log = () => {}, progress = () => {} }) {
   const cfg = { ...SEND_FILE_DEFAULTS, ...over };
   const data = readSource(cmd, job);
   const sha = sha256(data);
   // What this job has tried so far; kept in the outbox state across retries and restarts.
   if (!job.file || job.file.sha256 !== sha) job.file = { sha256: sha, tried: [], ...(job.file?.waiting ? { waiting: job.file.waiting } : {}) };
   try {
-    return await attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha });
+    return await attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progress, data, sha });
   } catch (e) {
     // It stays queued: from now on it is sent from a copy in the mesh home, because the agent's
     // file (often a scratch file) may be gone by the next try.
@@ -156,6 +165,8 @@ export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg
     // Whatever failed while the friend was offline, the friend coming online is the best next try.
     if (!e?.permanent && job.friendWasOnline === false) job.waitOnline = true;
     throw e;
+  } finally {
+    if (job.file) delete job.file.now;
   }
 }
 
@@ -244,7 +255,7 @@ async function sendToGroup({ peer, id, name, data, hasExpress, job, base, note, 
   return { delivery: "sent-to-group", via: "mail-server", group: true, ...base };
 }
 
-async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha }) {
+async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progress, data, sha }) {
   const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
   if (!f) throw permanent(`Not a friend: ${to}`);
   if (f.status === "requested" || !isFriend(peer, f.pubkey)) throw new Error("waiting for the friend to accept the request");
@@ -255,7 +266,11 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
   // The inline copies of this content share one id (a changed file gets a new one).
   const deliveryId = `${job.deliveryId ?? "f"}-${sha.slice(0, 12)}`;
   const note = (what) => { if (!state.tried.includes(what)) state.tried.push(what); };
+  // What is going on right now, for mesh status while a long send runs (saved by the outbox).
+  const step = (way, bytes) => { state.now = { way, bytes, since: Date.now() }; try { progress(); } catch {} };
   job.waitOnline = false;
+  delete job.waitNextOnline;
+  delete job.sawOffline;
 
   // A group: only the offline file message through the mail server (groups.mjs, feedback#325).
   // --no-group forgets it for good (also against later texts); --group remembers it.
@@ -267,6 +282,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
   }
 
   const native = typeof peer.isNativeFriend === "function" && peer.isNativeFriend(id);
+  if (native) state.phone = true; else delete state.phone;
   const online = f.status === "online";
   // The outbox runs a waiting job at once only when the friend comes online after this attempt
   // found it offline; a friend that is online and still refuses is retried with the usual back-off.
@@ -279,6 +295,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
     catch (e) { state.transfer = { reason: e?.message ?? String(e) }; }
     if (fileId) {
       note("transfer");
+      step("transfer", data.length);
       const t0 = Date.now();
       log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
       const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
@@ -290,47 +307,69 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
 
   // 2. Inline, live or on the mail server.
   const envelope = inlineEnvelope(name, data);
+  // Past MAIL_HARD_MAX no message carries it, live or on the mail server: only a direct transfer
+  // can. A Beagle phone app takes a file only as one message, so such a file can never reach a
+  // phone: say so now, instead of "kept until the friend is online" for days.
   const overHard = envelope.length > MAIL_HARD_MAX;
-  // Past MAIL_HARD_MAX no message carries it at all (16 MiB is also the live message cap), so
-  // such a file only goes by direct transfer. A transfer that just died means the friend is not
-  // really there, whatever its status still says: then the mail server, not a live try.
+  if (native && overHard) {
+    throw permanent(`too large for a phone: ${mb(data.length)} (${envelope.length} bytes encoded). A Beagle phone app takes a file only as one message, at most about ${mb(PHONE_FILE_MAX)}; it cannot take a direct transfer`);
+  }
+  // A transfer that just died means the friend is not really there, whatever its status still
+  // says: then the mail server, not a live try.
   const gone = /timeout|peer-offline|no-response/.test(String(state.transfer?.reason ?? ""));
-  // Only the mail server has this limit; a live inline message does not.
-  const toMail = !(online && !gone);
-  const refusedBefore = toMail && !overHard ? mailLimitKnown(home) : null;
+  const live = online && !gone && !overHard;
+  // The mail server's limit (this job's own 413, or one remembered within 24 h) holds only for the
+  // mail server. A friend that is online gets the live message whatever the mail server refused
+  // before (feedback#362: an 8 MB file to a phone that came online was never tried live).
+  const refusedBefore = !live && !overHard ? mailLimitKnown(home) : null;
   if (refusedBefore !== null && envelope.length >= refusedBefore && !state.overLimit) {
     state.overLimit = true;
     log(`SEND-FILE ${id}: ${name} ${data.length} bytes (${envelope.length} encoded) not uploaded: the mail server refused ${refusedBefore} encoded bytes within the last 24 h`);
   }
-  if (!overHard && !state.overLimit && (hasExpress || (online && !gone))) {
+  if (live || (hasExpress && !overHard && !state.overLimit)) {
+    const way = live ? "live" : "mail-server";
+    step(way, envelope.length);
     try {
       if (native) {
         if (typeof peer.sendInlineFile !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
         note("inline");
+        log(`SEND-FILE ${id}: ${name} ${data.length} bytes inline to a phone app (${envelope.length} encoded), ${live ? "live" : "mail server"}`);
         const r = await peer.sendInlineFile(id, { name, data, fileType: inlineFileType(name) });
         const d = r?.delivery;
-        if (d === "acked") return outcome(f, online ? "live" : "mail-server", base);
+        if (d === "acked") return outcome(f, way, base);
         if (d === "offline") { noteMailTook(home, envelope.length); return { delivery: "mail-server", via: "mail-server", ...base }; }
         return { delivery: "unconfirmed", via: "live", ...base };
       }
       if (typeof peer.sendTextUntilAck !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
       note("inline");
-      log(`SEND-FILE ${id}: ${name} ${data.length} bytes inline (${envelope.length} encoded), ${online && !gone ? "live" : "mail server"}, id ${deliveryId}`);
+      log(`SEND-FILE ${id}: ${name} ${data.length} bytes inline (${envelope.length} encoded), ${live ? "live" : "mail server"}, id ${deliveryId}`);
       const r = await peer.sendTextUntilAck(id, envelope, {
         deliveryId,
         timeoutMs: cfg.inlineAckMs + Math.min(120_000, Math.ceil(envelope.length / 100)),
         retryIntervalMs: Math.max(cfg.inlineAckMs, Math.min(120_000, Math.ceil(envelope.length / 100))),
       });
-      if (r?.delivery === "acked") return outcome(f, online && !gone ? "live" : "mail-server", base);
+      if (r?.delivery === "acked") return outcome(f, way, base);
       if (r?.delivery === "offline") noteMailTook(home, envelope.length); // the mail server stored it
       return { delivery: "mail-server", via: "mail-server", ...base };
     } catch (e) {
       if (e?.permanent) throw e;
+      const msg = e?.message ?? String(e);
       // Network or server trouble: retried with back-off (and at once when the friend comes online).
-      if (!tooLarge(e)) throw new Error(`the mail server did not take it: ${e?.message ?? e} (the upload broke off or the server did not answer); trying again`);
+      if (!tooLarge(e)) {
+        throw new Error(live ? `the live send did not go through: ${msg}; trying again`
+          : `the mail server did not take it: ${msg} (the upload broke off or the server did not answer); trying again`);
+      }
       state.overLimit = true;
       noteMailRefused(home, envelope.length);
-      log(`SEND-FILE ${id}: ${name} is over the mail server's limit (${e.message})`);
+      log(`SEND-FILE ${id}: ${name} is over the mail server's limit (${msg})`);
+      if (live) {
+        // The friend looked online, but the SDK found no live session and posted the file to the
+        // mail server, which refused it. Trying again while the friend stays "online" would upload
+        // the same megabytes again and again: wait until the friend has been offline and is back.
+        job.waitOnline = true;
+        job.waitNextOnline = true;
+        throw new Error(`the friend looked online, but the live send did not get through and the mail server refused it (over its limit, ${mb(data.length)}); kept until the friend is next online`);
+      }
     }
   }
   if (overHard) state.overLimit = true;
@@ -346,5 +385,5 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
   job.waitOnline = true;
   const why = state.overLimit ? `over the mail server's limit (${data.length} bytes)`
     : !hasExpress ? "no mail server configured" : state.transfer?.reason ?? "not sent";
-  throw new Error(`${why}; kept until the friend is online for a direct transfer`);
+  throw new Error(`${why}; kept until the friend is online${native ? ", then sent live" : " for a direct transfer"}`);
 }
