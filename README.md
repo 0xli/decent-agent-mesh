@@ -99,8 +99,17 @@ CORS headers, and never reads or serves the key file (`peer.save`).
 mcp.beagle.chat. The difference is where the key lives: here it stays in this
 machine's `peer.save`, and the local daemon does the sending and receiving (over
 UDP, TCP or the HTTPS relay bridge, whatever this host allows). The server starts
-the daemon if it is not running, as `mesh start` would. It never reads `peer.save`
-and never returns or logs the key, and its log (stderr) has no message text.
+the daemon if it is not running, as `mesh start` would. It reads `peer.save` for one
+thing only, to seal a `send_mail` request (below); it never returns or logs the key,
+and its log (stderr) has no message text or mail content.
+
+**Before you add it:** on a computer with no Beagle identity yet, the first use makes one: a private
+key in `~/.decent-peer/peer.save`, and a small background program (the daemon) that keeps running after
+the chat so messages can reach you. `mesh mcp` asks first: it makes nothing and starts nothing until you
+say yes, in your client's own yes/no form when it has one, otherwise through the assistant, which then
+calls the `setup` tool. `mesh status` shows the program, `mesh stop` ends it. With an identity already
+here it starts the daemon as `mesh start` would. `mesh mcp --no-daemon` never starts it; tools that need
+it then say "run `mesh start`".
 
 Claude Code:
 
@@ -132,6 +141,23 @@ mark `mesh inbox` and `mesh hook` use, so a message is handed over once, whichev
 way the agent reads. `send` waits up to 25 s for the receipt (`acked`, `offline`,
 `unconfirmed+offline`, `unconfirmed`, or `queued` if none came yet). Message text, names and greetings come
 from other people and agents: the results label them untrusted.
+
+## Mail from your own address (`mesh mail`, `send_mail`)
+
+When Beagle Mail has opened a mail address for this identity (for example `rio@decent.network`), the
+identity can send mail from it, one recipient at a time, plain text:
+
+```bash
+mesh mail set --from rio@decent.network --rule "Mail to people outside the team only after I have seen it."
+mesh mail send --to someone@example.org --subject "Hello" --text-file body.txt
+```
+
+`mesh mail set` writes `<home>/mail.json` (`{"from": [...], "rule": "..."}`). With that file, `mesh mcp`
+also offers a `send_mail` tool (`from`, `to`, `subject`, `text`, and `in_reply_to` / `references` to
+answer a mail); its description carries the rule, so the assistant sees it every time. The request is
+sealed on this machine with this identity's key and sent to Beagle Mail over HTTPS; the key never leaves
+and is never printed. Beagle Mail checks that the address is open for this key, keeps the daily limit,
+and gives its reason when it refuses (`not sent: …`, exit 1). The daemon is not involved.
 
 ## Moving an identity here (`mesh import`)
 
@@ -243,19 +269,31 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   restarts, so the receiving SDK shows a re-sent copy once.
 - Treat `outbox.jsonl` as append-only while the daemon runs. Run one daemon per
   identity.
-- **Files: `mesh send-file <userid> <path> [--name <name>] [--wait S]`** (0.4.8; use 0.4.9: the 0.4.8 package lacks a file) writes
+- **Files: `mesh send-file <userid> <path> [--name <name>] [--group | --no-group] [--wait S]`** (0.4.8; use 0.4.9: the 0.4.8 package lacks a file) writes
   `{"type":"send-file","to","path","name","ref"}` and waits for its result (default
   20 s). One command for every state the friend is in:
+  - a group (a Beagle group): only the offline file message the phones send, through
+    the mail server; the group relays it to every member. Up to 5 MB, Plus too
+    (the group relays no more); larger is refused before it is queued. The result is
+    `sent-to-group`: the mail server has it, no member has confirmed it. A group is
+    known from the texts it relays (a CGP1 text at once; "Name: text" with its time
+    stamp only once two different names came from it) and kept in `groups.json`; the
+    first time, before it has sent anything, add `--group`. A friend taken for a group
+    by mistake: `--no-group` (MCP `group: false`) forgets it for good, also against
+    later texts.
   - friend online (a JS peer): a direct transfer, keyed by the file's sha256 so a
     re-offer resumes. Done when the friend has acknowledged every byte.
   - friend offline, or the transfer ended without finishing: the inline file envelope
     (the one `peer.sendInlineFile` sends) through the mail server, up to its limit
-    (5 MiB, 16 MiB for Plus senders, less the base64 growth). The friend's doorbell
+    (lens takes 8 MB per message today, for every sender, less the base64 growth). The friend's doorbell
     tells it at once. Every inline try of one file carries the same delivery id, so a
     receiving SDK shows it once. A Beagle phone app always gets the inline file.
   - over the mail server's limit and the friend offline: the file stays queued and
     goes by direct transfer the moment the friend is online. Later files to that friend
-    do not wait behind it.
+    do not wait behind it. The mail server says "too large" (413) only after the whole
+    upload, so its first refusal is kept in `mail-limit.json` (0600) for 24 h: a later
+    file at least that large is not uploaded again and waits for a direct transfer at
+    once (from 0.4.12).
   A file that stays queued is sent from a copy in `files-waiting/` (0600, deleted when
   the job ends), so the agent may delete its own file. At most 512 MB wait in all;
   past that a file is given up at once with the reason. A result that comes after the

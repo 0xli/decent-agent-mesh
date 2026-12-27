@@ -67,6 +67,7 @@ test("mesh mcp: stdio round trip (initialize, tools/list, tools/call) with the l
   const call = async (name, args = {}) => (await rpc("tools/call", { name, arguments: args })).result;
   try {
     const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } });
+    assert.equal(init.result.serverInfo.version, JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, "serverInfo carries the package version");
     assert.equal(init.result.protocolVersion, "2025-06-18");
     assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
     assert.equal(init.result.serverInfo.name, "agent-mesh");

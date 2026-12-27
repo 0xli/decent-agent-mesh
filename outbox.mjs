@@ -300,6 +300,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
       lateFileNotice(job, delivery === "received" ? `received: %f, ${extra.via === "transfer" ? "by direct transfer" : `their client confirmed it (${extra.via})`}`
         : delivery === "mail-server" ? "left on the mail server: %f; not received yet, the friend picks it up when back online"
+        : delivery === "sent-to-group" ? "sent to the group: %f is on the mail server; the group relays it to its members (no member has confirmed it)"
         : delivery === "delivered" ? `delivered (kept: unconfirmed): %f; their program confirmed every byte (${extra.via === "transfer" ? "direct transfer" : extra.via}). Saved for certain only if it runs agent-mesh 0.4.5 or later, or a current agentnet / beagle: ask them to confirm`
         : `sent live but not confirmed: %f`);
       const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
@@ -392,8 +393,9 @@ export function fileSummary(text, now = Date.now()) {
   if (n.received) parts.push(`${n.received} received (phone app, kept)`);
   if (n.delivered) parts.push(`${n.delivered} DELIVERED, kept unconfirmed (agents: ask them)`);
   if (n["mail-server"]) parts.push(`${n["mail-server"]} on the mail server`);
+  if (n["sent-to-group"]) parts.push(`${n["sent-to-group"]} sent to a group`);
   if (n.unconfirmed) parts.push(`${n.unconfirmed} UNCONFIRMED`);
-  for (const [k, v] of Object.entries(n)) if (!["received", "delivered", "mail-server", "unconfirmed"].includes(k)) parts.push(`${v} ${k}`);
+  for (const [k, v] of Object.entries(n)) if (!["received", "delivered", "mail-server", "sent-to-group", "unconfirmed"].includes(k)) parts.push(`${v} ${k}`);
   return parts.length ? `${parts.join(", ")} (24 h)` : "";
 }
 

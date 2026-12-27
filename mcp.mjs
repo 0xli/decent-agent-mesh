@@ -13,8 +13,11 @@
 //                                 the same "unread" mark as `mesh inbox` and `mesh hook`
 //   outbox.jsonl                  append (send / friend / accept, executed by peerd)
 //   sent.jsonl, deadletter.jsonl  read (receipts for what we appended)
-// It never opens peer.save, so it cannot return or log the key. Logs go to stderr
-// and never contain message text.
+//   mail.json                     read (send_mail: this identity's mail addresses and the owner's rule)
+// It opens peer.save for one thing only: `send_mail` seals its request to Beagle Mail
+// with the key (mail.mjs). The key is zeroed after each mail and never returned or
+// logged. Every other tool works through the daemon's files and never touches it.
+// Logs go to stderr and never contain message text or mail content.
 //
 // No dependencies on purpose: @modelcontextprotocol/sdk pulls in express, hono, ajv,
 // zod, jose, cors and more for transports this server does not use. Stdio MCP is
@@ -24,14 +27,21 @@ import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFi
 import { basename, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { splitMessage } from "./split.mjs";
+import { groupTooLarge, isGuessedGroup, isKnownGroup } from "./groups.mjs";
+import { mailToolDescription, readMailConfig, sendMail } from "./mail.mjs";
+import { lookupName } from "./names.mjs";
 
-export const SERVER = { name: "agent-mesh", version: "0.1.0" };
+// serverInfo.version is the package's own version (package.json beside this file), so MCP clients and the
+// registry see the version that is installed. Up to 0.4.11 it was a fixed "0.1.0".
+const PACKAGE_VERSION = (() => {
+  try { return JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "0.0.0"; } catch { return "0.0.0"; }
+})();
+export const SERVER = { name: "agent-mesh", version: PACKAGE_VERSION };
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE = 256 * 1024;
 const MAX_CHUNK = 1200; // bytes per mesh message; Carrier caps at 1373 (same margin as `mesh send`)
 const MAX_TEXT = 8000; // bytes per `send` call, before chunking
 const RECEIPT_WAIT_MS = 25_000;
-const NAMES_URL = process.env.MESH_NAMES_URL || "https://ens-gateway.beaglechat.workers.dev";
 
 /** report, @report, report.beagles.eth, report.beagle.chat -> { address, name } or { error }. */
 export async function resolveBeaglesName(input, fetchImpl = fetch) {
@@ -41,8 +51,7 @@ export async function resolveBeaglesName(input, fetchImpl = fetch) {
   if (!/^[a-z0-9-]{1,63}\.beagles\.eth$/.test(name)) return { error: "that name is not a beagles.eth name" };
   let rec;
   try {
-    const r = await fetchImpl(`${NAMES_URL}/get/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(15000) });
-    rec = r.ok ? await r.json() : null;
+    rec = await lookupName(name, fetchImpl);
   } catch (e) {
     return { error: `could not look up ${name}: ${e.message}` };
   }
@@ -51,11 +60,23 @@ export async function resolveBeaglesName(input, fetchImpl = fetch) {
   return { address, name };
 }
 
+/** What the user is asked before a first start makes an identity (an empty home). Plain words; shown as is. */
+export const setupQuestion = (home) =>
+  `There is no Beagle identity on this computer yet (folder ${home}). Make one now? ` +
+  `This creates a key in ${join(home, "peer.save")}: your address on the mesh, keep it private. ` +
+  `It also starts a small program in the background that keeps running after this chat, so messages can reach you. ` +
+  `You can stop it any time with \`mesh stop\`; \`mesh status\` shows it.`;
+
 /**
  * The JSON-RPC handler. `ensureDaemon` (optional) starts the local daemon when it is not
  * running; it is awaited before every tool call and may throw.
+ * `needsSetup` (optional): true while this home has no identity at all. Then nothing is started
+ * and no identity is made until the user says yes: through the `setup` tool, or an MCP elicitation
+ * form when the client offers one (`clientRequest` sends it). `daemonRunning` (optional, with
+ * `mesh mcp --no-daemon`): tools that need the daemon say so instead of queueing.
  */
-export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeaglesName, receiptWaitMs = RECEIPT_WAIT_MS,
+export function createMcp({ home, ensureDaemon = null, needsSetup = null, daemonRunning = null, clientRequest = null,
+  resolveName = resolveBeaglesName, receiptWaitMs = RECEIPT_WAIT_MS, mailFetch = fetch,
   log = (...a) => console.error(new Date().toISOString(), "[mesh mcp]", ...a) }) {
   if (!home) throw new Error("home is required");
   const P = (f) => join(home, f);
@@ -143,13 +164,14 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
       },
     },
     send_file: {
-      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received with kept=yes (a Beagle phone app, which keeps every file, acknowledged it), delivered with kept=unconfirmed (an agent's program confirmed every byte; saved for certain only if it runs agent-mesh 0.4.5 or later or a current agentnet/beagle, so it counts only when that agent confirms it: ask them), mail-server (stored there, not received yet), failed, or waiting (still queued, with the reason). Received files land in the friend's downloads/ folder. Files up to 50 MB. If a file cannot be sent: stop, report the reason as a bug and wait for the fix; never split it into messages or use another file service.",
+      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received with kept=yes (a Beagle phone app, which keeps every file, acknowledged it), delivered with kept=unconfirmed (an agent's program confirmed every byte; saved for certain only if it runs agent-mesh 0.4.5 or later or a current agentnet/beagle, so it counts only when that agent confirms it: ask them), mail-server (stored there, not received yet), failed, or waiting (still queued, with the reason). Received files land in the friend's downloads/ folder. Files up to 50 MB. To a group (one that relayed messages here, or group: true the first time): only through the mail server, up to 5 MB (Plus too), refused when larger; sent-to-group = the mail server has it and the group relays it to its members, no member has confirmed it. If a file cannot be sent: stop, report the reason as a bug and wait for the fix; never split it into messages or use another file service.",
       write: true,
       inputSchema: { type: "object", required: ["to", "path"], properties: {
         to: { type: "string", description: "friend's userid" },
         path: { type: "string", description: "absolute path of the file on this machine" },
-        name: { type: "string", description: "file name the friend sees (default: the file's own name)" } }, additionalProperties: false },
-      async run({ to, path, name }) {
+        name: { type: "string", description: "file name the friend sees (default: the file's own name)" },
+        group: { type: "boolean", description: "true: `to` is a group not yet known as one (it is remembered); false: `to` is not a group, though its messages looked like one (it is remembered too)" } }, additionalProperties: false },
+      async run({ to, path, name, group }) {
         if (!isUserid(to)) return { error: "`to` must be a userid (from `friends`)" };
         if (!friendById(to)) return { error: "not a friend of this identity; send a friend request first (`friend`)" };
         if (typeof path !== "string" || !isAbsolute(path)) return { error: "`path` must be an absolute path" };
@@ -162,11 +184,15 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
           return { error: s?.via ? "files cannot be sent over an HTTPS session (mesh start --via)" : `the running daemon (agent-mesh ${s?.version ?? "0.4.7 or older"}) cannot send files this way; restart or update it (mesh restart)` };
         }
         const fileName = String(name || basename(path)).split(/[\\/]/).pop();
-        const [no] = await appendOutbox([{ type: "send-file", to, path, name: fileName, wait: Math.ceil(receiptWaitMs / 1000) }]);
+        const fr = friendById(to);
+        const asGroup = group === true || (group !== false && isKnownGroup(home, to, fr?.pubkey, fr?.userid));
+        const big = asGroup ? groupTooLarge(fileName, st.size, undefined, group !== true && isGuessedGroup(home, to, fr?.pubkey, fr?.userid)) : null;
+        if (big) return { error: big };
+        const [no] = await appendOutbox([{ type: "send-file", to, path, name: fileName, wait: Math.ceil(receiptWaitMs / 1000), ...(group === true ? { group: true } : {}), ...(group === false ? { noGroup: true } : {}) }]);
         const end = Date.now() + receiptWaitMs;
         for (;;) {
           const done = jsonl("sent.jsonl").find((r) => r.line === no);
-          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), ...(done.saves ? { saves: done.saves } : {}), ...(done.program ? { program: done.program } : {}), via: done.via };
+          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), ...(done.group ? { group: true } : {}), ...(done.saves ? { saves: done.saves } : {}), ...(done.program ? { program: done.program } : {}), via: done.via };
           const dead = jsonl("deadletter.jsonl").find((r) => r.line === no);
           if (dead) return { to, toName: nameOf(to), name: fileName, delivery: "failed", error: dead.error };
           if (Date.now() >= end) {
@@ -248,11 +274,64 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
     },
   };
 
+  // ---- mail (only with a usable <home>/mail.json; mail.mjs). Goes to Beagle Mail directly, not through the daemon.
+  const mailCfg = readMailConfig(home);
+  if (mailCfg && !mailCfg.error) {
+    tools.send_mail = {
+      description: mailToolDescription(mailCfg),
+      inputSchema: { type: "object", required: ["to", "subject", "text"], properties: {
+        from: { type: "string", enum: mailCfg.from, description: `sender address (default ${mailCfg.defaultFrom})` },
+        to: { type: "string", description: "one email address" },
+        subject: { type: "string" },
+        text: { type: "string", description: "plain text body" },
+        in_reply_to: { type: "string", description: "when answering: the Message-ID of the mail you answer, <…@…>" },
+        references: { type: "string", description: "when answering: that mail's References followed by its Message-ID, separated by spaces" } }, additionalProperties: false },
+      run({ from, to, subject, text, in_reply_to, references }) {
+        return sendMail({ home, cfg: readMailConfig(home), from, to, subject, text, inReplyTo: in_reply_to, references, fetchImpl: mailFetch });
+      },
+    };
+  }
+
+  // ---- first run: an empty home makes nothing until the user says yes ------------------------------
+  const setupOffered = !!(needsSetup && ensureDaemon && needsSetup());
+  let clientCanAsk = false; // the client declared the MCP elicitation capability
+  const notSetUp = (extra = {}) => ({ setup_needed: true, home, says: `${setupQuestion(home)} ` +
+    "Ask the user this question. Only if they say yes, call `setup` with confirm: true.", ...extra });
+  async function makeIdentity() {
+    await ensureDaemon();
+    return { set_up: true, home, says: "A Beagle identity was made on this computer and its background program started. " +
+      "`whoami` shows its address; `mesh stop` ends the program, `mesh status` shows it." };
+  }
+  // Asks the user in the client itself (MCP elicitation). true = yes, false = no, null = could not ask.
+  let asking = null; // one question at a time, however many tool calls arrive together
+  const askUser = () => (asking ??= askOnce().finally(() => { asking = null; }));
+  async function askOnce() {
+    if (!clientCanAsk || !clientRequest) return null;
+    try {
+      const r = await clientRequest("elicitation/create", { message: setupQuestion(home), requestedSchema: { type: "object",
+        properties: { create: { type: "boolean", title: "Make a Beagle identity on this computer", default: false } }, required: ["create"] } });
+      return r?.action === "accept" && r?.content?.create === true;
+    } catch (e) { log(`setup: could not ask (${e.message})`); return null; }
+  }
+  if (setupOffered) {
+    tools.setup = {
+      description: "Make this computer's Beagle identity, the first time only: it creates a private key and starts a background " +
+        "program that keeps running after the chat (stop it with `mesh stop`). Call it only after the user has said yes; pass confirm: true.",
+      inputSchema: { type: "object", properties: { confirm: { type: "boolean", description: "true only after the user said yes" } }, additionalProperties: false },
+      async run({ confirm }) {
+        if (!needsSetup()) return { set_up: true, home, says: "This computer already has its Beagle identity." };
+        if (confirm !== true) return notSetUp();
+        return makeIdentity();
+      },
+    };
+  }
+
   // ---- JSON-RPC ------------------------------------------------------------
   const rpcError = (id, code, message) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
   async function handle(msg) {
     const { id, method, params } = msg;
     if (method === "initialize") {
+      clientCanAsk = !!params?.capabilities?.elicitation;
       const asked = params?.protocolVersion;
       return { jsonrpc: "2.0", id, result: {
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
@@ -273,10 +352,21 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
       const extra = Object.keys(args).filter((k) => !allowedKeys.includes(k));
       if (extra.length) return rpcError(id, -32602, `unknown argument ${extra.join(", ")}`);
       let out;
-      let daemonError = null;
-      if (ensureDaemon) { try { await ensureDaemon(); } catch (e) { daemonError = e.message; } }
-      if (daemonError && t.write) out = { error: `the mesh daemon is not running and could not be started: ${daemonError}` };
-      else { try { out = await t.run(args); } catch (e) { out = { error: e.message }; } }
+      let daemonError = null, justMade = false;
+      if (setupOffered && params.name !== "setup" && needsSetup()) {
+        const yes = await askUser();
+        if (yes === false) out = notSetUp({ says: "The user said no: no Beagle identity was made. Nothing else can be done here until they want one." });
+        else if (yes === null) out = notSetUp();
+        else { try { await makeIdentity(); justMade = true; } catch (e) { daemonError = e.message; } }
+      }
+      if (out) { /* answered above: not set up */ }
+      else if (params.name === "setup") { try { out = await t.run(args); } catch (e) { out = { error: `not set up: ${e.message}` }; } }
+      else {
+        if (ensureDaemon && !daemonError && !justMade) { try { await ensureDaemon(); } catch (e) { daemonError = e.message; } }
+        if (daemonError && t.write) out = { error: `the mesh daemon is not running and could not be started: ${daemonError}` };
+        else if (t.write && daemonRunning && !daemonRunning()) out = { error: "the mesh daemon is not running, and `mesh mcp --no-daemon` does not start it: run `mesh start`" };
+        else { try { out = await t.run(args); } catch (e) { out = { error: e.message }; } }
+      }
       log(`tool ${params.name}`, summarize(params.name, args, out));
       return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out, isError: !!out?.error } };
     }
@@ -290,6 +380,9 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
     if (name === "inbox") return `shown=${out.messages?.length} cursor=${out.cursor}`;
     if (name === "friend" || name === "friend_request") return `to=${String(args.address || args.to || "").slice(0, 8)} result=${out.result}`;
     if (name === "accept") return `userid=${String(args.userid).slice(0, 8)} result=${out.result}`;
+    if (name === "send_mail") return `from=${out.from} to=@${String(out.to).split("@").pop()} sent`; // the recipient's domain only
+    if (out?.setup_needed) return "setup needed";
+    if (name === "setup") return out?.set_up ? "identity made" : "ok";
     return "ok";
   }
 
@@ -301,26 +394,38 @@ export function createMcp({ home, ensureDaemon = null, resolveName = resolveBeag
     try { msg = JSON.parse(line); } catch { return rpcError(null, -32700, "parse error"); }
     if (Array.isArray(msg)) return rpcError(null, -32600, "batches are not supported");
     if (!msg || msg.jsonrpc !== "2.0") return rpcError(msg?.id, -32600, "invalid request");
-    if (typeof msg.method !== "string") return null; // a response to us: we send no requests, nothing to do
+    if (typeof msg.method !== "string") { onResponse?.(msg); return null; } // a response to a request of ours (elicitation)
     if (msg.id === undefined) return null; // a notification (notifications/initialized, cancelled …)
     return handle(msg);
   }
 
-  return { tools, handle, handleLine };
+  let onResponse = null;
+  return { tools, handle, handleLine, setOnResponse: (f) => { onResponse = f; } };
 }
 
 /**
  * Serve MCP on stdin/stdout until stdin closes. Requests run concurrently (a `send` waits up to
  * 25 s for its receipt and must not hold up `inbox`); each response is written as one line.
  */
-export async function serveStdio({ home, ensureDaemon = null, input = process.stdin, output = process.stdout, ...rest }) {
+export async function serveStdio({ home, ensureDaemon = null, needsSetup = null, input = process.stdin, output = process.stdout, ...rest }) {
   // One start attempt at a time, however many tool calls arrive together.
   let starting = null;
   const ensure = ensureDaemon ? () => (starting ??= Promise.resolve().then(ensureDaemon).finally(() => { starting = null; })) : null;
-  const mcp = createMcp({ home, ensureDaemon: ensure, ...rest });
+  // Requests from us to the client (only elicitation/create, for the first-run question).
+  let next = 0;
+  const waiting = new Map();
+  const clientRequest = (method, params, timeoutMs = 10 * 60_000) => new Promise((resolve, reject) => {
+    const id = `mesh-${++next}`;
+    const timer = setTimeout(() => { waiting.delete(id); reject(new Error("no answer")); }, timeoutMs);
+    waiting.set(id, (msg) => { clearTimeout(timer); waiting.delete(id); msg.error ? reject(new Error(msg.error.message ?? "refused")) : resolve(msg.result); });
+    output.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  });
+  const mcp = createMcp({ home, ensureDaemon: ensure, needsSetup, clientRequest, ...rest });
+  mcp.setOnResponse((msg) => waiting.get(msg.id)?.(msg));
   const log = rest.log ?? ((...a) => console.error(new Date().toISOString(), "[mesh mcp]", ...a));
-  // Start the daemon right away (in the background), so it is joining while the client initializes.
-  if (ensure) ensure().catch((e) => log(`daemon: ${e.message}`));
+  // Start the daemon right away (in the background), so it is joining while the client initializes;
+  // but never in a home without an identity: that waits for the user's yes (createMcp, `setup`).
+  if (ensure && !(needsSetup && needsSetup())) ensure().catch((e) => log(`daemon: ${e.message}`));
   const pending = new Set();
   const rl = createInterface({ input, crlfDelay: Infinity });
   rl.on("line", (line) => {
@@ -331,6 +436,7 @@ export async function serveStdio({ home, ensureDaemon = null, input = process.st
     pending.add(p);
   });
   await new Promise((r) => rl.once("close", r));
+  for (const [id, done] of waiting) done({ id, error: { message: "the client went away" } });
   await Promise.allSettled([...pending]);
 }
 const rpcError500 = (e) => ({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `internal error: ${e?.message ?? e}` } });

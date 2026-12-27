@@ -8,7 +8,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { homeHolder } from "../node.mjs";
+import { DEFAULT_BOOTSTRAPS, homeHolder } from "../node.mjs";
 import { install } from "../relay-bridge.mjs";
 
 const MESH = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "mesh");
@@ -126,4 +126,13 @@ test("relay bridge: one net.connect hook, each install adds its relays", () => {
   raw.on("error", () => {});
   assert.equal(raw.constructor.name, "Socket", "other connections are untouched");
   raw.destroy();
+});
+
+// peer takes the first three relays in list order (tcp-relay-pool.js start()). Older
+// versions have 13.58.208.50 first and, up to peer 0.1.199, send there whoever is on it:
+// it must stay among our first three, after our own two nodes (client-kit, 2026-12-26).
+test("default relays: our two nodes, then 13.58.208.50, then 18.216.102.47", () => {
+  const hosts = DEFAULT_BOOTSTRAPS.map((n) => n.host);
+  assert.deepEqual(hosts.slice(0, 4), ["144.202.113.167", "149.28.98.141", "13.58.208.50", "18.216.102.47"]);
+  assert.equal(new Set(hosts).size, hosts.length, "no relay listed twice");
 });

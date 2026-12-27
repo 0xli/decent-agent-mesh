@@ -20,17 +20,23 @@
 //                                 block until a message is unread, print it (not marked read)
 //   mesh hook [--path]            Claude Code Stop hook ("command": "mesh hook")
 //   mesh send <userid> <text>     queue a text (daemon sends via warm conn)
-//   mesh send-file <userid> <path> [--name <name>] [--wait S] [--json]
+//   mesh send-file <userid> <path> [--name <name>] [--group | --no-group] [--wait S] [--json]
 //                                 send a file to a friend, online or offline (direct transfer, else
 //                                 the mail server); waits up to S s (default 20) and says what became
 //                                 of it. Received files land in <home>/downloads/
+//   mesh mail [show] | set --from <addr>[,<addr>] [--rule <text>] | send --to <addr> --subject <s>
+//        (--text <t> | --text-file <path>) [--from <addr>] [--in-reply-to <id>] [--references <ids>] [--json]
+//                                 mail from this identity's own address through Beagle Mail (mail.mjs);
+//                                 the addresses and the owner's rule live in <home>/mail.json
 //   mesh friend <address|name> [hello] queue a friend request; a name is a beagles.eth name ("report")
 //   mesh accept <userid>          queue accept of a pending friend request
 //   mesh requests                 print incoming friend requests
 //   mesh friends                  print established friends
 //   mesh whoami                   print daemon status.json
 //   mesh probe [--json]           test this host's network; prints the level (L0-L3) to use
-//   mesh mcp                      MCP server on stdio for this identity ({"command":"mesh","args":["mcp"]});
+//   mesh mcp [--no-daemon]        MCP server on stdio for this identity ({"command":"mesh","args":["mcp"]});
+//                                 in a home with no identity yet it asks the user before making one;
+//                                 --no-daemon never starts the daemon (tools that need it say so)
 //                                 starts the daemon if it is not running
 //   mesh import <keyfile> [--force] install a decent-peer-tox-keypair-v1 key file (the Beagle web app's
 //                                 "Download key file") as this identity's peer.save
@@ -52,6 +58,7 @@ import { fileURLToPath } from "node:url";
 import { parseAvatar, punkImageUrl, readProfile, writeProfile } from "./profile.mjs";
 import { sentSummary, fileSummary } from "./outbox.mjs";
 import { splitMessage } from "./split.mjs";
+import { groupTooLarge, isGuessedGroup, isKnownGroup } from "./groups.mjs";
 import { homeHolder } from "./node.mjs";
 
 // Leading global options: --id <name> picks a hosted identity, --host <dir> its host folder.
@@ -377,8 +384,7 @@ const fmtProfile = (p) => [
 
 // `mesh friend report` works like Add in the Beagle apps: a Carrier address is
 // used as is; anything else is a beagles.eth name ("report" -> report.beagles.eth),
-// looked up on the public name gateway, which gives its carrierAddress.
-const NAMES_URL = process.env.MESH_NAMES_URL || "https://ens-gateway.beaglechat.workers.dev";
+// looked up on the public name gateway (names.mjs), which gives its carrierAddress.
 const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{40,60}$/;
 async function friendTarget(x) {
   x = x.trim();
@@ -388,8 +394,8 @@ async function friendTarget(x) {
   if (!name.includes(".")) name += ".beagles.eth";
   let rec;
   try {
-    const r = await fetch(`${NAMES_URL}/get/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(15000) });
-    rec = r.ok ? await r.json() : null;
+    const { lookupName } = await import("./names.mjs");
+    rec = await lookupName(name);
   } catch (e) {
     console.error(`could not look up ${name}: ${e.message}. Use the address instead (it is on https://app.beagle.chat/${name}).`);
     process.exit(1);
@@ -689,8 +695,17 @@ switch (cmd) {
   case "mcp": {
     // stdout carries JSON-RPC only: everything else (start messages included) goes to stderr.
     console.log = console.error;
+    const o = flags(a, { "no-daemon": "bool" });
+    if (o._.length) { console.error("usage: mesh mcp [--no-daemon]"); process.exit(1); }
     const { serveStdio } = await import("./mcp.mjs");
-    await serveStdio({ home: HOME, ensureDaemon: async () => { if (!daemonPid() && !foreignDaemon()) await start([]); } });
+    const { checkKeyFile } = await import("./keyfile.mjs");
+    const running = () => !!(daemonPid() || foreignDaemon() || hostLock());
+    // An empty home (no key file of any kind, nothing running): make no identity and start nothing until the
+    // user says yes (mcp.mjs: the `setup` tool, or the client's own yes/no form). A damaged or moved key is not
+    // "empty": the start then refuses with how to restore it, as before.
+    const needsSetup = () => { if (running() || process.env.MESH_VIA) return false; try { return !checkKeyFile(HOME).exists; } catch { return false; } };
+    if (o["no-daemon"]) await serveStdio({ home: HOME, daemonRunning: running });
+    else await serveStdio({ home: HOME, needsSetup, ensureDaemon: async () => { if (!running()) await start([]); } });
     break;
   }
   case "start": try { await start(a); } catch (e) { console.error(e.message); process.exit(1); } break;
@@ -840,8 +855,9 @@ switch (cmd) {
     break;
   }
   case "send-file": {
-    const o = flags(a, { name: "value", wait: "value", json: "bool" });
-    if (o._.length !== 2) { console.error("usage: mesh send-file <userid> <path> [--name <name>] [--wait S] [--json]"); process.exit(1); }
+    const o = flags(a, { name: "value", wait: "value", json: "bool", group: "bool", "no-group": "bool" });
+    if (o.group === true && o["no-group"] === true) { console.error("--group and --no-group together: pick one"); process.exit(1); }
+    if (o._.length !== 2) { console.error("usage: mesh send-file <userid> <path> [--name <name>] [--group | --no-group] [--wait S] [--json]"); process.exit(1); }
     const [given, raw] = o._;
     const path = resolve(raw);
     let st;
@@ -853,8 +869,16 @@ switch (cmd) {
     const name = String(o.name || basename(path)).split(/[\\/]/).pop();
     const wait = o.wait === undefined ? 20 : Number(o.wait);
     if (!Number.isFinite(wait) || wait < 0) { console.error("--wait needs a number of seconds"); process.exit(1); }
+    // A group (known from what it relays, or --group the first time): through the mail server,
+    // up to 5 MB, refused here and not queued when larger (groups.mjs, feedback#325).
+    const fr = (() => { try { return JSON.parse(rd("friends.json") || "[]").find((x) => x.pubkey === to || x.userid === to) ?? null; } catch { return null; } })();
+    // --no-group: not a group, from now on (the daemon keeps that in groups.json).
+    const noGroup = o["no-group"] === true;
+    const group = !noGroup && (o.group === true || isKnownGroup(HOME, to, fr?.pubkey, fr?.userid));
+    const big = group ? groupTooLarge(name, st.size, undefined, o.group !== true && isGuessedGroup(HOME, to, fr?.pubkey, fr?.userid)) : null;
+    if (big) { console.error(`not sent: ${big}`); process.exit(1); }
     const ref = randomBytes(6).toString("hex");
-    out({ type: "send-file", to, path, name, ref, wait });
+    out({ type: "send-file", to, path, name, ref, wait, ...(o.group === true ? { group: true } : {}), ...(noGroup ? { noGroup: true } : {}) });
     const who = `${friendName(to) ? `${friendName(to)} ` : ""}${to}`;
     const what = `"${name}" (${kb(st.size)})`;
     if (!(daemonPid() || foreignDaemon() || hostLock())) {
@@ -871,13 +895,14 @@ switch (cmd) {
     const json = (obj, code) => { console.log(JSON.stringify({ to, toName: friendName(to) ?? null, name, bytes: st.size, ...obj })); process.exit(code); };
     if (r.done) {
       const d = r.done, sha = d.sha256 ? `, sha256 ${d.sha256.slice(0, 16)}…` : "";
-      const code = d.delivery === "received" || d.delivery === "mail-server" ? 0 : d.delivery === "delivered" ? 3 : 2;
+      const code = d.delivery === "received" || d.delivery === "mail-server" || d.delivery === "sent-to-group" ? 0 : d.delivery === "delivered" ? 3 : 2;
       const kept = d.kept ?? (d.delivery === "received" ? "yes" : d.delivery === "delivered" ? "unconfirmed" : "not yet");
       if (o.json) json({ delivery: d.delivery, kept, ...(d.saves ? { saves: d.saves } : {}), ...(d.program ? { program: d.program } : {}), via: d.via ?? null, sha256: d.sha256 ?? null }, code);
       const how = d.via === "transfer" ? "by direct transfer, every byte acknowledged" : d.via === "live" ? "sent live, receipt from their client" : "picked up from the mail server, receipt from their client";
       if (d.delivery === "received") console.log(`received: ${what} -> ${who} (a Beagle phone app, which keeps every file), ${how}${sha}`);
       else if (d.delivery === "delivered" && d.saves === "yes") console.log(`delivered, kept UNCONFIRMED: ${what} -> ${who}, ${how}. Their program (${d.program}) saves the files it receives; kept is confirmed only when they confirm it is in their downloads${sha}`);
       else if (d.delivery === "delivered") console.log(`delivered, kept UNCONFIRMED: ${what} -> ${who}, ${how}. Their program confirmed every byte; it is saved for certain only if it runs agent-mesh 0.4.5 or later, or a current agentnet / beagle (agent-mesh before 0.4.5 confirms files and drops them). Ask them to confirm it is in their downloads${sha}`);
+      else if (d.delivery === "sent-to-group") console.log(`sent to the group: ${what} -> ${who} is on the mail server; the group relays it to its members (no member has confirmed it)${sha}`);
       else if (d.delivery === "mail-server") console.log(`left on the mail server: ${what} -> ${who} is offline; the file waits there and is delivered when they come online (not received yet)${sha}`);
       else if (d.delivery === "unconfirmed") console.log(`sent live but not confirmed: ${what} -> ${who}'s app took it, its device did not acknowledge it${sha}`);
       else console.log(`${d.delivery}: ${what} -> ${who}${sha}`);
@@ -887,6 +912,42 @@ switch (cmd) {
     if (o.json) json({ delivery: "waiting", kept: "not yet", why: waitingWhy(r.job) }, 2);
     console.log(`not sent yet after ${wait} s: ${what} -> ${who}: ${waitingWhy(r.job)}. It stays queued and goes as soon as it can; mesh status shows it.`);
     process.exit(2);
+  }
+  case "mail": {
+    const { readMailConfig, writeMailConfig, sendMail, MAIL_FILE } = await import("./mail.mjs");
+    const [sub = "show", ...rest] = a;
+    if (sub === "show") {
+      const c = readMailConfig(HOME);
+      if (!c) { console.log(`no ${MAIL_FILE} yet. Once Beagle Mail has opened an address for this identity:\n  mesh mail set --from <address> [--rule "<what the assistant must respect>"]`); break; }
+      if (c.error) { console.error(c.error); process.exit(1); }
+      console.log(`from: ${c.from.join(", ")} (default ${c.defaultFrom})${c.rule ? `\nrule: ${c.rule}` : ""}${c.custom ? `\nurl: ${c.url}` : ""}`);
+      break;
+    }
+    if (sub === "set") {
+      const o = flags(rest, { from: "value", rule: "value" });
+      if (o._.length || !o.from) { console.error("usage: mesh mail set --from <addr>[,<addr>] [--rule <text>]"); process.exit(1); }
+      try {
+        const c = writeMailConfig(HOME, { from: String(o.from).split(","), rule: o.rule });
+        console.log(`${P(MAIL_FILE)}: from ${c.from.join(", ")} (default ${c.defaultFrom})${c.rule ? `, rule set` : ""}`);
+      } catch (e) { console.error(`not written: ${e.message}`); process.exit(1); }
+      break;
+    }
+    if (sub === "send") {
+      const o = flags(rest, { from: "value", to: "value", subject: "value", text: "value", "text-file": "value", "in-reply-to": "value", references: "value", json: "bool" });
+      if (o._.length || !o.to || !o.subject || (o.text === undefined) === (o["text-file"] === undefined)) {
+        console.error("usage: mesh mail send --to <addr> --subject <s> (--text <t> | --text-file <path>) [--from <addr>] [--in-reply-to <id>] [--references <ids>] [--json]");
+        process.exit(1);
+      }
+      let text = o.text;
+      if (text === undefined) { try { text = readFileSync(resolve(o["text-file"]), "utf8"); } catch (e) { console.error(`not sent: cannot read ${o["text-file"]}: ${e.code ?? e.message}`); process.exit(1); } }
+      const r = await sendMail({ home: HOME, cfg: readMailConfig(HOME), from: o.from, to: o.to, subject: o.subject, text, inReplyTo: o["in-reply-to"], references: o.references });
+      if (o.json) console.log(JSON.stringify(r));
+      else if (r.sent) console.log(`sent from ${r.from} to ${r.to}${r.messageId ? ` (Message-ID ${r.messageId})` : ""}`);
+      else console.error(r.error);
+      process.exit(r.sent ? 0 : 1);
+    }
+    console.error("usage: mesh mail [show] | mesh mail set --from <addr>[,<addr>] [--rule <text>] | mesh mail send --to … (mesh help)");
+    process.exit(1);
   }
   case "friend": {
     if (!a[0]) { console.error("usage: mesh friend <address | name> [hello]"); process.exit(1); }
@@ -925,7 +986,7 @@ switch (cmd) {
   profile:  mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none] [--clear]
   friends:  mesh id | friend <address|name> [hello] | requests | accept <userid> | friends
   messages: mesh send <userid> <text> | inbox [--json] | peek [--json]
-  files:    mesh send-file <userid> <path> [--name <name>] [--wait 20] [--json]
+  files:    mesh send-file <userid> <path> [--name <name>] [--group | --no-group] [--wait 20] [--json]
             (online: direct transfer; offline: the mail server, up to its limit; bigger: kept until
              they are online. Prints received / left on the mail server / not sent yet and why.
              Exit 0 = received or on the mail server, 2 = not yet, 1 = failed,
@@ -937,11 +998,20 @@ switch (cmd) {
             over ssh, or write an order into outbox.jsonl by hand.
             mesh watch [--interval 5] [--timeout S] [--json]   (blocks until a message is unread)
             mesh hook [--path]   (Claude Code Stop hook: "command": "mesh hook")
+  mail:     mesh mail [show]   (this identity's mail addresses, from <home>/mail.json)
+            mesh mail set --from <addr>[,<addr>] [--rule <text>]   (once Beagle Mail has opened the address)
+            mesh mail send --to <addr> --subject <s> (--text <t> | --text-file <path>) [--from <addr>]
+                           [--in-reply-to <id>] [--references <ids>] [--json]
+            (sealed here with this identity's key, sent by Beagle Mail; one recipient, plain text;
+             Beagle Mail keeps the daily limit and says why if it refuses. Exit 0 = sent, 1 = not sent)
   web view: mesh web [--port 8770]   (read-only, 127.0.0.1 only)
   network:  mesh probe [--json]   (what this host can reach; which level, L0-L3, to use)
   MCP:      mesh mcp   (MCP server on stdio; client config {"command":"mesh","args":["mcp"]};
-                        tools status whoami inbox send send_file friends friend friend_request accept;
-                        starts the daemon if it is not running)
+                        tools status whoami inbox send send_file friends friend friend_request accept,
+                        and send_mail when <home>/mail.json lists this identity's mail addresses;
+                        starts the daemon if it is not running. The first time, with no identity here yet,
+                        it makes none and starts nothing until the user says yes (tool \`setup\`).
+            mesh mcp --no-daemon   (never starts the daemon; tools that need it say "run mesh start")
   identity: mesh import <keyfile> [--force]   (install a key file, e.g. from the Beagle web app's
                         "Download key file", as this identity; --force replaces a different one,
                         keeping the old key as peer.save.bak-<time>; prints the userid, never the key)

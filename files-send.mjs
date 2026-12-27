@@ -26,7 +26,9 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { contentTypeForFileName } from "@decentnetwork/peer";
 import { FILE_MAX, isFriend } from "./commands.mjs";
+import { forgetGroup, groupTooLarge, isGuessedGroup, isKnownGroup, rememberGroup } from "./groups.mjs";
 
 export const SEND_FILE_DEFAULTS = {
   transferMaxMs: 30 * 60_000, // safety cap only: the SDK ends a stalled transfer itself after 60 s
@@ -40,6 +42,43 @@ export const MAIL_HARD_MAX = 16 * 1024 * 1024 - 4 * 1024;
 const permanent = (message) => Object.assign(new Error(message), { permanent: true });
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 const tooLarge = (e) => /status=413|too large/i.test(String(e?.message ?? e));
+
+// The mail server cannot be asked for its limit (Express has no such route), and it answers 413
+// only after the whole body was sent: 8.7 MB took 107 s on 2026-12-26 before lens refused it.
+// So the first refusal is remembered in <home>/mail-limit.json: a later file whose encoded form is
+// at least that large is not uploaded again, it waits for a direct transfer. The memory lasts 24 h
+// (the server or the sender's plan may change), and a larger post the server takes clears it.
+export const MAIL_LIMIT_TTL_MS = 24 * 3600_000;
+const limitInMemory = new Map(); // without a home (tests, embedding)
+const limitFile = (home) => join(home, "mail-limit.json");
+function readMailLimit(home) {
+  if (!home) return limitInMemory.get("") ?? null;
+  try {
+    const r = JSON.parse(readFileSync(limitFile(home), "utf-8"));
+    return Number.isFinite(r?.refusedBytes) && Number.isFinite(r?.at) ? r : null;
+  } catch { return null; }
+}
+function writeMailLimit(home, r) {
+  if (!home) { if (r) limitInMemory.set("", r); else limitInMemory.delete(""); return; }
+  try {
+    if (r) writeFileSync(limitFile(home), JSON.stringify(r) + "\n", { mode: 0o600 });
+    else unlinkSync(limitFile(home));
+  } catch { /* memory only matters for speed; never fail a send over it */ }
+}
+/** The smallest encoded size the mail server refused within the last 24 h, or null. */
+export function mailLimitKnown(home, now = Date.now()) {
+  const r = readMailLimit(home);
+  return r && now - r.at < MAIL_LIMIT_TTL_MS ? r.refusedBytes : null;
+}
+function noteMailRefused(home, bytes, now = Date.now()) {
+  const known = mailLimitKnown(home, now);
+  if (known === null || bytes < known) writeMailLimit(home, { refusedBytes: bytes, at: now });
+}
+function noteMailTook(home, bytes, now = Date.now()) {
+  const r = readMailLimit(home);
+  // The server took this size: a refusal at or below it no longer holds, nor does an expired one.
+  if (r && (bytes >= r.refusedBytes || now - r.at >= MAIL_LIMIT_TTL_MS)) writeMailLimit(home, null);
+}
 
 /** The type the inline envelope carries, as peer's inlineFileTypeFor(name). */
 export function inlineFileType(name) {
@@ -184,6 +223,27 @@ function outcome(f, via, base, extra = {}) {
   return { delivery: "delivered", kept: "unconfirmed", saves: program ? "yes" : "unknown", ...(program ? { program } : {}), via, ...base, ...extra };
 }
 
+/** A file to a group: one post of the offline file message to the mail server, which the group
+ *  pulls and relays to every member. "sent-to-group" = the mail server has it; no member has
+ *  confirmed anything. Never a direct transfer or an inline message (a group relays that as text). */
+async function sendToGroup({ peer, id, name, data, hasExpress, job, base, note, log, guessed }) {
+  const big = groupTooLarge(name, data.length, contentTypeForFileName(name), guessed);
+  if (big) throw permanent(big);
+  if (typeof peer.sendFileViaExpress !== "function") throw permanent("files cannot be sent to a group on this connection (mesh start --via)");
+  if (!hasExpress) throw permanent("a group takes files through the mail server, and no mail server is configured");
+  // Retried with the usual back-off whatever the group's status: the mail server is the way in.
+  job.friendWasOnline = true;
+  note("group");
+  log(`SEND-FILE ${id}: ${name} ${data.length} bytes to a group, through the mail server`);
+  try {
+    await peer.sendFileViaExpress(id, { name, data });
+  } catch (e) {
+    if (/too large|limit/i.test(String(e?.message ?? e))) throw permanent(`the mail server did not take it: ${e.message}`);
+    throw new Error(`the mail server did not take it: ${e?.message ?? e}; trying again`);
+  }
+  return { delivery: "sent-to-group", via: "mail-server", group: true, ...base };
+}
+
 async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, sha }) {
   const f = peer.friends().find((x) => x.pubkey === to || x.userid === to);
   if (!f) throw permanent(`Not a friend: ${to}`);
@@ -196,6 +256,15 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
   const deliveryId = `${job.deliveryId ?? "f"}-${sha.slice(0, 12)}`;
   const note = (what) => { if (!state.tried.includes(what)) state.tried.push(what); };
   job.waitOnline = false;
+
+  // A group: only the offline file message through the mail server (groups.mjs, feedback#325).
+  // --no-group forgets it for good (also against later texts); --group remembers it.
+  if (cmd.noGroup === true && forgetGroup(home, id, f.userid)) log(`GROUP ${id}: not a group (send-file --no-group)`);
+  if (cmd.noGroup !== true && (cmd.group === true || isKnownGroup(home, id, f.userid))) {
+    if (cmd.group === true && rememberGroup(home, f.userid ?? id, "--group")) log(`GROUP ${id}: remembered as a group (send-file --group)`);
+    const guessed = cmd.group !== true && isGuessedGroup(home, id, f.userid);
+    return sendToGroup({ peer, id, name, data, hasExpress, job, base, note, log, guessed });
+  }
 
   const native = typeof peer.isNativeFriend === "function" && peer.isNativeFriend(id);
   const online = f.status === "online";
@@ -226,6 +295,13 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
   // such a file only goes by direct transfer. A transfer that just died means the friend is not
   // really there, whatever its status still says: then the mail server, not a live try.
   const gone = /timeout|peer-offline|no-response/.test(String(state.transfer?.reason ?? ""));
+  // Only the mail server has this limit; a live inline message does not.
+  const toMail = !(online && !gone);
+  const refusedBefore = toMail && !overHard ? mailLimitKnown(home) : null;
+  if (refusedBefore !== null && envelope.length >= refusedBefore && !state.overLimit) {
+    state.overLimit = true;
+    log(`SEND-FILE ${id}: ${name} ${data.length} bytes (${envelope.length} encoded) not uploaded: the mail server refused ${refusedBefore} encoded bytes within the last 24 h`);
+  }
   if (!overHard && !state.overLimit && (hasExpress || (online && !gone))) {
     try {
       if (native) {
@@ -234,7 +310,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
         const r = await peer.sendInlineFile(id, { name, data, fileType: inlineFileType(name) });
         const d = r?.delivery;
         if (d === "acked") return outcome(f, online ? "live" : "mail-server", base);
-        if (d === "offline") return { delivery: "mail-server", via: "mail-server", ...base };
+        if (d === "offline") { noteMailTook(home, envelope.length); return { delivery: "mail-server", via: "mail-server", ...base }; }
         return { delivery: "unconfirmed", via: "live", ...base };
       }
       if (typeof peer.sendTextUntilAck !== "function") throw permanent("files cannot be sent on this connection (mesh start --via)");
@@ -246,12 +322,14 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, data, s
         retryIntervalMs: Math.max(cfg.inlineAckMs, Math.min(120_000, Math.ceil(envelope.length / 100))),
       });
       if (r?.delivery === "acked") return outcome(f, online && !gone ? "live" : "mail-server", base);
+      if (r?.delivery === "offline") noteMailTook(home, envelope.length); // the mail server stored it
       return { delivery: "mail-server", via: "mail-server", ...base };
     } catch (e) {
       if (e?.permanent) throw e;
       // Network or server trouble: retried with back-off (and at once when the friend comes online).
       if (!tooLarge(e)) throw new Error(`the mail server did not take it: ${e?.message ?? e} (the upload broke off or the server did not answer); trying again`);
       state.overLimit = true;
+      noteMailRefused(home, envelope.length);
       log(`SEND-FILE ${id}: ${name} is over the mail server's limit (${e.message})`);
     }
   }

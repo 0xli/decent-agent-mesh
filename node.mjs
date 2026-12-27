@@ -16,6 +16,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { createOutbox, pinOutboxStart, OUTBOX_COMMANDS } from "./outbox.mjs";
+import { noteGroupText } from "./groups.mjs";
 import { attachFileReceive, handleCanary, inlineFileText } from "./commands.mjs";
 import { checkKeyFile, mergeMeshFriends, readKeyFile, secureFiles } from "./keyfile.mjs";
 import { DEFAULT_BRIDGES, hasWebSocket, install, probeViaBridge } from "./relay-bridge.mjs";
@@ -66,6 +67,9 @@ export function homeHolder(home, self = process.pid) {
 }
 
 // Same hosts @decentnetwork/lan 0.1.332 ships (git v0.1.333 is unchanged).
+// The daemon connects to the first three and sends through the first of them.
+// 13.58.208.50 stays third although it answers badly (2026-12-26): other versions
+// have it first, and up to peer 0.1.199 they send there without looking who is on it.
 // Our nodes first, then the rest of that list that completed a TCP handshake
 // on 33445 from this machine on 2026-12-17. Dropped, no answer on 33445:
 // 54.193.141.205, 154.64.235.176, 52.74.215.181, 52.83.171.135 (listed on 443;
@@ -74,13 +78,13 @@ export const DEFAULT_BOOTSTRAPS = Object.freeze([
   { host: "144.202.113.167", port: 33445, pk: "EfT4YMq6qfHdDsCiBCgsEmA78E2NxVYVKVUS9bD6w9GH" }, // lens
   { host: "149.28.98.141", port: 33445, pk: "81PPfuEyzSovgxymxr2ifiCWXdB5CGaiofx5MrxnhYV7" }, // gojipower
   { host: "13.58.208.50", port: 33445, pk: "89vny8MrKdDKs7Uta9RdVmspPjnRMdwMmaiEW27pZ7gh" },
+  { host: "18.216.102.47", port: 33445, pk: "G5z8MqiNDFTadFUPfMdYsYtkUDbX5mNCMVHMZtsCnFeb" },
   { host: "18.216.6.197", port: 33445, pk: "H8sqhRrQuJZ6iLtP2wanxt4LzdNrN2NNFnpPdq1uJ9n2" },
   { host: "52.57.248.163", port: 33445, pk: "CfJLve8FNQPQJ9xYQ8oEVkPxeAPCN7iSdhnYFkWmWgLn" },
   { host: "35.179.41.220", port: 33445, pk: "6u2vKadPa9wqDf531QaZy7FJN3c7Wzntm7dKXxXqvyNB" },
   { host: "52.63.19.190", port: 33445, pk: "EeNenbyS4sx3qtu82esT1V1NMe9dZib5LyQmYGM6fboK" },
   { host: "47.100.103.201", port: 33445, pk: "CX1XH419p4xJ5SV4KvDxBeKYSRdMJW9QpdWJY8owUxHd" },
   { host: "139.129.193.117", port: 33445, pk: "67UQhssARwMky1YgFA2oDGZ1RiQYQmS6JqWFHxtopKq5" },
-  { host: "18.216.102.47", port: 33445, pk: "G5z8MqiNDFTadFUPfMdYsYtkUDbX5mNCMVHMZtsCnFeb" },
 ].map((n) => Object.freeze(n)));
 
 // Express = the offline mailbox (HTTPS store-and-forward). @decentnetwork/peer has
@@ -375,6 +379,9 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
         const text = f ? f.text : msg.text;
         appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text, via, ...(f?.file ? { file: f.file } : {}) }) + "\n");
         log(`RECV ${msg.pubkey} (${via}): ${text}`);
+        // A group shows itself by what it relays (groups.mjs): files to it then go the group's way.
+        try { const how = noteGroupText(home, msg.pubkey, msg.text); if (how) log(`GROUP ${msg.pubkey}: remembered as a group (${how})`); }
+        catch (e) { log(`GROUP ${msg.pubkey}: not remembered: ${e?.message ?? e}`); }
       } catch (e) {
         log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}${msg.via === "offline" ? " (stays on the relay, retried)" : ""}`);
         throw e;

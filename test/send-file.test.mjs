@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createOutbox as create, OUTBOX_COMMANDS, fileSummary } from "../outbox.mjs";
-import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX } from "../files-send.mjs";
+import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS } from "../files-send.mjs";
 import { safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
@@ -153,6 +153,66 @@ test("over the mail server's limit, friend offline: kept, said why, and sent the
   await until(() => h.sent().length === 1, 4000, "receipt after the friend came online");
   assert.equal(h.sent()[0].delivery, "delivered"); assert.equal(h.sent()[0].via, "transfer");
   assert.deepEqual(peer.calls.map((c) => c.fn), ["inline", "transfer"]);
+});
+
+test("a mail server refusal is remembered 24 h: a file as large is not uploaded again, a smaller one still goes, an old memory is ignored", async () => {
+  const C1 = "C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1", C2 = "C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2C2";
+  const C3 = "C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3C3", C4 = "C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4";
+  const LIMIT = 3_500_000; // encoded bytes this double's "server" takes
+  const h = home(), peer = fakePeer({
+    friends: [B, C1, C2, C3, C4].map((id) => ({ pubkey: id, userid: id, status: "offline", protoVersion: 2 })),
+    inline: async (to, text) => { if (text.length > LIMIT) throw new Error("express POST lens.beagle.chat:443 failed status=413"); return { delivery: "offline" }; } });
+  const posts = () => peer.calls.filter((c) => c.fn === "inline");
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000, retryMaxMs: 60_000 }).start();
+  const memo = join(h.dir, "mail-limit.json");
+
+  // 1. The first file over the limit is uploaded once and refused; the refusal is kept (0600).
+  h.put({ type: "send-file", to: B, path: h.file("3mb.bin", Buffer.alloc(3_000_000, 1)), ref: "m1" });
+  await until(() => h.state().queue.find((j) => j.cmd.ref === "m1")?.lastError, 4000, "first refusal");
+  assert.equal(posts().length, 1);
+  const kept = JSON.parse(readFileSync(memo, "utf8"));
+  assert.equal(kept.refusedBytes, posts()[0].text.length);
+  assert.equal(statSync(memo).mode & 0o777, 0o600);
+
+  // 2. A larger file to another friend: not uploaded at all, kept for a direct transfer.
+  h.put({ type: "send-file", to: C1, path: h.file("4mb.bin", Buffer.alloc(4_000_000, 2)), ref: "m2" });
+  await until(() => h.state().queue.find((j) => j.cmd.ref === "m2")?.lastError, 4000, "second job");
+  const j2 = h.state().queue.find((j) => j.cmd.ref === "m2");
+  assert.match(j2.lastError, /over the mail server's limit .*kept until the friend is online/);
+  assert.equal(j2.waitOnline, true);
+  assert.equal(posts().length, 1, "no second upload of a size the server refused");
+
+  // 3. A smaller file still goes to the mail server.
+  h.put({ type: "send-file", to: C2, path: h.file("1mb.bin", Buffer.alloc(1_000_000, 3)), ref: "m3" });
+  await until(() => h.sent().some((r) => r.ref === "m3"), 4000, "small file stored");
+  assert.equal(h.sent().find((r) => r.ref === "m3").delivery, "mail-server");
+  assert.equal(posts().length, 2);
+  assert.ok(existsSync(memo), "a smaller post does not clear what was refused");
+
+  // 4. A refusal older than 24 h is not trusted: the next large file is tried again.
+  writeFileSync(memo, JSON.stringify({ refusedBytes: kept.refusedBytes, at: Date.now() - MAIL_LIMIT_TTL_MS - 1000 }));
+  h.put({ type: "send-file", to: C3, path: h.file("4mb-b.bin", Buffer.alloc(4_000_000, 4)), ref: "m4" });
+  await until(() => posts().length === 3, 4000, "old memory ignored");
+
+  await until(() => h.state().queue.find((j) => j.cmd.ref === "m4")?.lastError, 4000, "refused again");
+  assert.ok(Date.now() - JSON.parse(readFileSync(memo, "utf8")).at < 60_000, "the new refusal is remembered afresh");
+
+  // 5. After the memory ran out, the server took a size it once refused (limit raised): forgotten.
+  writeFileSync(memo, JSON.stringify({ refusedBytes: 2_000_000, at: Date.now() - MAIL_LIMIT_TTL_MS - 1000 }));
+  h.put({ type: "send-file", to: C4, path: h.file("2mb.bin", Buffer.alloc(2_000_000, 5)), ref: "m5" });
+  await until(() => h.sent().some((r) => r.ref === "m5"), 4000, "post above the old memory");
+  assert.equal(existsSync(memo), false);
+});
+
+test("a remembered mail server refusal does not hold back a live inline message to a friend who is online", async () => {
+  const h = home();
+  writeFileSync(join(h.dir, "mail-limit.json"), JSON.stringify({ refusedBytes: 1000, at: Date.now() }));
+  const peer = fakePeer({ transfer: () => null, inline: async () => ({ delivery: "acked" }) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: B, path: h.file("live.bin", Buffer.alloc(50_000, 6)), ref: "l1" });
+  await until(() => h.sent().length === 1, 4000);
+  assert.deepEqual(peer.calls.map((c) => c.fn), ["transfer", "inline"]);
+  assert.equal(h.sent()[0].via, "live");
 });
 
 test("past the mail server's hard cap nothing is posted at all", async () => {
