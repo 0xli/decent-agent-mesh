@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { buildState, startWebServer } from "../web.mjs";
 
 const SECRET = "SECRET-KEY-MATERIAL-7f3a9c";
-const ME = "4AsdtNLUwnu9uXgGP4Jcwv97EVakhs5pG6ZMaqiDycy5";
+const ME = "MeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMe1"; // made up
 const BOB = "BobBobBobBobBobBobBobBobBobBobBobBobBobBob1";
 const CAROL = "CarolCarolCarolCarolCarolCarolCarolCarol12";
 const DAVE = "DaveDaveDaveDaveDaveDaveDaveDaveDaveDave123";
