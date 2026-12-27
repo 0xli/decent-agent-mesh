@@ -784,7 +784,7 @@ test("a file over the 4 MB a phone is proven to take live: still sent, with a pl
   finish();
   await until(() => h.sent().length === 1, 4000, "receipt");
   assert.equal(h.sent()[0].delivery, "unconfirmed");
-  assert.match(h.sent()[0].note, /^5\.7 MB is more than the 4 MB .*send it smaller \(split or compressed\) or as a link$/);
+  assert.match(h.sent()[0].note, /^5\.7 MB is more than the 4 MB .*If they do not confirm it, tell them, and send a smaller version \(compressed\)$/);
   assert.equal(h.dead().length, 0, "not refused");
   assert.equal(peer.calls.length, 1);
 });

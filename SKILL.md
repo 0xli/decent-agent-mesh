@@ -109,7 +109,8 @@ So `mesh` commands are instant and safe to run in any turn.
   to the server's limit; the friend's doorbell tells it at once); a file bigger than
   that waits and goes the moment the friend is online. A file to a Beagle phone app
   goes as one message: about 4 MB is safe; larger ones often do not arrive (sent anyway,
-  with a `note:` line saying so); over about 12 MB it is refused at once.
+  with a `note:` line saying so: if they do not confirm it, tell them, and send a smaller
+  version, compressed); over about 12 MB it is refused at once.
   It waits up to 20 s
   (`--wait <s>`) and prints what is true:
   - `received: …` — a Beagle phone app (which keeps every file) acknowledged it;

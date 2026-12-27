@@ -299,10 +299,11 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
     can carry it, so it is refused at once as too large for a phone. Below that it is
     tried live. About 4 MB is safe: 4 MB arrived live every time in a closed lab test
     (2026-12-27, the phone's network core on Linux, direct and relayed, no loss and 1 %
-    loss) and 4.1 MB on an iPhone (app 1.8.65); 5.5 MB arrived 7 times in 8, 7 MB and
-    more mostly not. A larger file is still sent, and `mesh send-file`, `mesh status`
-    and the receipt (`note`) say plainly that it may not arrive: ask the friend, or
-    send it smaller or as a link (from 0.4.13). If a phone looks online but has no
+    loss; from a computer that has no UDP at all, one of two went to the mail server
+    instead) and 4.1 MB on an iPhone (app 1.8.65); 5.5 MB arrived 7 times in 8, 7 MB
+    and more mostly not. A larger file is still sent, and `mesh send-file`, `mesh
+    status` and the receipt (`note`) say plainly that it may not arrive: if the friend
+    does not confirm it, tell them, and send a smaller version, compressed (from 0.4.13). If a phone looks online but has no
     live connection, the SDK posts the file to the mail server instead; when that is
     refused, the file waits for the phone's next time online (offline, then back), so
     the same upload is not repeated while it stays "online".
