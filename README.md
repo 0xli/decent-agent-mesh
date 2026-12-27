@@ -295,8 +295,10 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
     kept in `mail-limit.json` (0600) for 24 h: a later file at least that large is not
     uploaded again and waits for the friend at once (from 0.4.12). That limit is the
     mail server's only: it never holds back a live message (from 0.4.13).
-  - a phone app takes a file only as one message, at most about 12 MB of file: a larger
-    one is refused at once as too large for a phone. If a phone looks online but has no
+  - a phone app takes a file only as one message. Over about 12 MB of file no message
+    can carry it, so it is refused at once as too large for a phone. Below that it is
+    tried live, but only 4.1 MB has been seen to arrive live (iPhone app 1.8.65,
+    2026-12-27); larger files are not proven yet. If a phone looks online but has no
     live connection, the SDK posts the file to the mail server instead; when that is
     refused, the file waits for the phone's next time online (offline, then back), so
     the same upload is not repeated while it stays "online".
