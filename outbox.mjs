@@ -265,7 +265,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
 
   // A file whose result comes after the command stopped waiting (cmd.wait s, default 20): the
   // agent is told in its own inbox, or it would never learn that the file was sent or given up.
-  function lateFileNotice(job, text) {
+  function lateFileNotice(job, text, note) {
     if (job.cmd.type !== "send-file") return;
     // A hand-written outbox line has no command waiting for its result: always told.
     const waited = job.cmd.as ? 0 : (Number.isFinite(Number(job.cmd.wait)) ? Number(job.cmd.wait) : 20) * 1000 + 5000;
@@ -276,7 +276,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     const mins = Math.max(1, Math.round((Date.now() - job.firstAt) / 60_000));
     try {
       appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: iso(), from: "mesh", via: "local",
-        text: `[mesh] ${text.replace("%f", `"${name}" -> ${who}`)} (${mins} min after ${job.cmd.as ? `your outbox "${job.cmd.as}" line` : "mesh send-file"}; a note from your own mesh daemon, not a message from a friend)` }) + "\n");
+        text: `[mesh] ${text.replace("%f", `"${name}" -> ${who}`)}${note ? `. ${note}` : ""} (${mins} min after ${job.cmd.as ? `your outbox "${job.cmd.as}" line` : "mesh send-file"}; a note from your own mesh daemon, not a message from a friend)` }) + "\n");
     } catch (e) { log(`inbox note failed: ${e.message}`); }
   }
 
@@ -302,7 +302,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
         : delivery === "mail-server" ? "left on the mail server: %f; not received yet, the friend picks it up when back online"
         : delivery === "sent-to-group" ? "sent to the group: %f is on the mail server; the group relays it to its members (no member has confirmed it)"
         : delivery === "delivered" ? `delivered (kept: unconfirmed): %f; their program confirmed every byte (${extra.via === "transfer" ? "direct transfer" : extra.via}). Saved for certain only if it runs agent-mesh 0.4.5 or later, or a current agentnet / beagle: ask them to confirm`
-        : `sent live but not confirmed: %f`);
+        : `sent live but not confirmed: %f`, delivery === "received" ? undefined : extra.note);
       const what = job.cmd.type === "send" ? `: ${String(job.cmd.text).slice(0, 80)}` : "";
       log(`SENT ${label(job)} [${delivery}]${what}`);
     } catch (e) {

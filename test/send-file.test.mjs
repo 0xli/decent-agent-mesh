@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createOutbox as create, OUTBOX_COMMANDS, fileSummary } from "../outbox.mjs";
-import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS, PHONE_FILE_MAX } from "../files-send.mjs";
+import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS, PHONE_FILE_MAX, PHONE_LIVE_PROVEN } from "../files-send.mjs";
 import { safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
@@ -767,4 +767,33 @@ test("#362 while a long live send runs, mesh status says what is going on (saved
   finish();
   await until(() => h.sent().length === 1, 4000, "receipt");
   assert.equal(h.sent()[0].via, "live");
+});
+
+// Closed lab, 2026-12-27: a phone app took 4 MB live every time; 7 MB and more mostly not, and the
+// sender was left with "accepted". A larger file still goes, and the sender is told so plainly.
+test("a file over the 4 MB a phone is proven to take live: still sent, with a plain note in status and the receipt", async () => {
+  const h = cliHome();
+  writeFileSync(join(h.dir, "friends.json"), JSON.stringify([{ pubkey: N, userid: N, name: "Pat", status: "online" }]));
+  let finish;
+  const peer = fakePeer({ friends: PHONE("online"), phoneInline: () => new Promise((r) => { finish = () => r({ delivery: "accepted" }); }) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("big.mp4", Buffer.alloc(PHONE_LIVE_PROVEN + 2_000_000, 7)), ref: "p7" });
+  await until(() => finish, 4000, "live send started");
+  await until(() => h.state().queue[0]?.file?.now?.way === "live", 2000, "progress saved");
+  assert.match(run(h.dir, ["status"]).stdout, /sending now \(live message, .*\)\. 5\.7 MB is more than the 4 MB a phone app has been seen to take live; a larger file often does not arrive/);
+  finish();
+  await until(() => h.sent().length === 1, 4000, "receipt");
+  assert.equal(h.sent()[0].delivery, "unconfirmed");
+  assert.match(h.sent()[0].note, /^5\.7 MB is more than the 4 MB .*send it smaller \(split or compressed\) or as a link$/);
+  assert.equal(h.dead().length, 0, "not refused");
+  assert.equal(peer.calls.length, 1);
+});
+
+test("a file of 4 MB or less to a phone carries no size note", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("online") });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("ok.mp4", Buffer.alloc(PHONE_LIVE_PROVEN, 8)), ref: "p8" });
+  await until(() => h.sent().length === 1, 4000, "receipt");
+  assert.equal(h.sent()[0].delivery, "received");
+  assert.equal(h.sent()[0].note, undefined);
 });

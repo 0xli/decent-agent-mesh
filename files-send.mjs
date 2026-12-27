@@ -47,6 +47,12 @@ export const MAIL_HARD_MAX = 16 * 1024 * 1024 - 4 * 1024;
 // less, is used as the one cap for every message, live or stored. A phone app takes a file only as
 // one message, so it gets at most about 12 MB of file.
 export const PHONE_FILE_MAX = Math.floor((MAIL_HARD_MAX - 512) * 3 / 4);
+// What a phone app has been seen to take live (closed lab on 188, 2026-12-27: peer 0.1.199 to the
+// native core, two runs each, direct and relay, no loss and 1 % loss): 4 MB arrived every time,
+// 5.5 MB 7 times in 8, 7 MB and more mostly not (the core lost the friend after about 30 s and the
+// sender was left with "accepted"). A larger file is still sent; the sender is told so plainly.
+export const PHONE_LIVE_PROVEN = 4_000_000;
+export const phoneSizeNote = (bytes) => `${mb(bytes)} is more than the 4 MB a phone app has been seen to take live; a larger file often does not arrive. If they do not confirm it, send it smaller (split or compressed) or as a link`;
 
 const permanent = (message) => Object.assign(new Error(message), { permanent: true });
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -283,6 +289,11 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
 
   const native = typeof peer.isNativeFriend === "function" && peer.isNativeFriend(id);
   if (native) state.phone = true; else delete state.phone;
+  if (native && data.length > PHONE_LIVE_PROVEN) {
+    base.note = phoneSizeNote(data.length);
+    if (state.phoneNote !== base.note) log(`SEND-FILE ${id}: ${name}: ${base.note}`);
+    state.phoneNote = base.note;
+  } else delete state.phoneNote;
   const online = f.status === "online";
   // The outbox runs a waiting job at once only when the friend comes online after this attempt
   // found it offline; a friend that is online and still refuses is retried with the usual back-off.
