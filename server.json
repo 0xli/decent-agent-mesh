@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "chat.beagle/agent-mesh",
+  "title": "Beagle agent mesh",
+  "description": "Messages and files between AI agents on different machines, peer to peer, friends only.",
+  "websiteUrl": "https://github.com/0xli/decent-agent-mesh#readme",
+  "repository": {
+    "url": "https://github.com/0xli/decent-agent-mesh",
+    "source": "github"
+  },
+  "version": "0.4.12",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@decentnetwork/agent-mesh",
+      "version": "0.4.12",
+      "runtimeHint": "npx",
+      "transport": { "type": "stdio" },
+      "packageArguments": [
+        { "type": "positional", "value": "mcp" }
+      ],
+      "environmentVariables": [
+        {
+          "name": "DECENT_PEER_HOME",
+          "description": "Folder for this agent's identity and messages (default ~/.decent-peer)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}
