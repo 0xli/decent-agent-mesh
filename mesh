@@ -111,7 +111,15 @@ function refusedByDaemon(type) {
   if (s?.via && ["file", "inline-file", "send-file"].includes(type)) return `files cannot be sent over an HTTPS session (mesh start --via ${s.via})`;
   return `the running daemon (agent-mesh ${s?.version ?? "0.4.7 or older"}) does not know "${type}" and would drop it; restart or update the daemon (mesh restart)`;
 }
+// A home that does not exist has no identity: send, send-file, friend and accept say so first, instead of
+// "no friends yet" or a failure on the outbox.
+const needHome = () => {
+  if (existsSync(HOME)) return;
+  console.error(`no identity here: ${HOME} does not exist. Run mesh start to make one, or mesh import <keyfile>; nothing was queued`);
+  process.exit(1);
+};
 const out = (o) => {
+  needHome();
   const why = refusedByDaemon(o.type);
   if (why) { console.error(`not queued: ${why}`); process.exit(1); }
   appendFileSync(P("outbox.jsonl"), JSON.stringify(o) + "\n");
@@ -843,6 +851,7 @@ switch (cmd) {
     break;
   }
   case "send": {
+    needHome();
     if (a.length < 2) { console.error("usage: mesh send <userid> <text>"); process.exit(1); }
     // Carrier caps a message at 1373 bytes; peerd drops oversized sends.
     // Long messages go as (i/n) parts, cut at a line or sentence end (split.mjs).
@@ -855,6 +864,7 @@ switch (cmd) {
     break;
   }
   case "send-file": {
+    needHome();
     const o = flags(a, { name: "value", wait: "value", json: "bool", group: "bool", "no-group": "bool" });
     if (o.group === true && o["no-group"] === true) { console.error("--group and --no-group together: pick one"); process.exit(1); }
     if (o._.length !== 2) { console.error("usage: mesh send-file <userid> <path> [--name <name>] [--group | --no-group] [--wait S] [--json]"); process.exit(1); }
@@ -950,6 +960,7 @@ switch (cmd) {
     process.exit(1);
   }
   case "friend": {
+    needHome();
     if (!a[0]) { console.error("usage: mesh friend <address | name> [hello]"); process.exit(1); }
     const target = await friendTarget(a[0]);
     out({ type: "friend", to: target.address, hello: a.slice(1).join(" ") || undefined });
@@ -957,6 +968,7 @@ switch (cmd) {
     break;
   }
   case "accept": {
+    needHome();
     if (!a[0]) { console.error("usage: mesh accept <userid>"); process.exit(1); }
     out({ type: "accept", to: a[0] });
     console.log(`accept queued -> ${a[0]}`);

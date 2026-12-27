@@ -118,3 +118,18 @@ test("friend: an address is used as is; a name is looked up (report -> report.be
     assert.equal(lines().length, 5, "nothing queued for an unknown name");
   } finally { srv.close(); rmSync(home, { recursive: true, force: true }); }
 });
+
+test("a home that does not exist: send / friend / accept / send-file say 'no identity here', create nothing", () => {
+  const parent = mkdtempSync(join(tmpdir(), "mesh-nohome-"));
+  const home = join(parent, "missing");
+  const addr = "1".repeat(4) + "A".repeat(48); // made up, not anyone's address
+  try {
+    for (const args of [["friend", addr, "hi"], ["accept", "B".repeat(44)], ["send", "someone", "hi"], ["send-file", "someone", MESH]]) {
+      const r = spawnSync(process.execPath, [MESH, ...args], { env: { ...process.env, DECENT_PEER_HOME: home }, encoding: "utf8", timeout: 20000 });
+      assert.equal(r.status, 1, `${args[0]}: ${r.stderr}`);
+      assert.match(r.stderr, /no identity here: .*missing does not exist/, args[0]);
+      assert.doesNotMatch(r.stderr, /ENOENT|at Object/, args[0]);
+    }
+    assert.equal(existsSync(home), false, "nothing created");
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});
