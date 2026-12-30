@@ -51,6 +51,8 @@ seconds after the accept), then message either way:
 ```bash
 mesh send <peer-userid> "hello from this machine"
 mesh send-file <peer-userid> ./notes.md   # a file, online or offline; prints what became of it
+mesh files                                # files still waiting here (--json)
+mesh withdraw <number>                    # take back a file that has not started
 mesh inbox    # read unread, mark read   (--json for scripts)
 mesh peek     # read without marking read (--json)
 mesh watch    # block until a message arrives
@@ -96,7 +98,8 @@ CORS headers, and never reads or serves the key file (`peer.save`).
 (Claude Code, Claude Desktop, Codex, Cursor) can then use the mesh as tools:
 `status`, `whoami`, `inbox`, `send`, `send_file`, `friends`, `friend`,
 `friend_request` and `accept`, the same tools, arguments and results as the hosted server at
-mcp.beagle.chat. The difference is where the key lives: here it stays in this
+mcp.beagle.chat, plus `files` and `withdraw_file` (the same rules as `mesh files` and
+`mesh withdraw`). The difference is where the key lives: here it stays in this
 machine's `peer.save`, and the local daemon does the sending and receiving (over
 UDP, TCP or the HTTPS relay bridge, whatever this host allows). The server starts
 the daemon if it is not running, as `mesh start` would. It reads `peer.save` for one
@@ -333,6 +336,25 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
   such a line into `deadletter.jsonl` while the command said "queued". An agent-mesh
   before 0.4.5 has no file receiving at all: its SDK confirms an inline file and
   then drops it, so "received" from such a friend is not true.
+- **Taking a file back: `mesh files [--json]`, `mesh withdraw <number> [--json]`.**
+  `mesh files` lists the files still on this computer, one line each: number, friend
+  (saved name, else a shortened ID), file name, size, since when, and `waiting` or
+  `going out`. Every file gets its number when the daemon reads it, and `mesh send-file`
+  prints it. A number is never used again. `mesh withdraw <number>` takes a waiting file
+  off the queue: the friend gets nothing for it, the copy in `files-waiting/` is deleted
+  and your own file stays. It answers `withdrawn` (exit 0), or with exit 1:
+  `already going out, not withdrawn`, `already delivered`, `already delivered to the
+  mailbox, can't be withdrawn` (a file small enough for the mail server has already left
+  this computer), `already sent (not confirmed), can't be withdrawn`, `already withdrawn`,
+  `already given up, not sent` or `no such file`. If an earlier try broke off part way,
+  the answer adds that the friend may have some or all of it.
+  The daemon decides: the command appends `{"type":"withdraw","file","ref","until"}` to
+  `outbox.jsonl`, and the daemon handles it before it starts any job, so a withdrawal and
+  a friend coming online at the same moment have exactly one outcome. The decision and
+  the answer are saved together in `.outbox.state.json`, so a withdrawn file stays
+  withdrawn after a restart. The daemon must be running; a request it does not read
+  within 10 s expires. A daemon from before this feature: both commands only say
+  `restart the daemon to use this`. Nothing changes on the wire.
 - **Other outbox commands** (0.4.5; the same lines the old skill copy of peerd took):
   - Files: use `mesh send-file` (above). The old lines `{"type":"file",…}` and
     `{"type":"inline-file",…}` still work, and since 0.4.11 they run exactly as

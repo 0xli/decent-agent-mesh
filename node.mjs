@@ -447,16 +447,20 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     // Started once: in mailbox-only mode before the join, otherwise right after it.
     const toUserid = (s) => { try { return carrierIdFromAddress(s); } catch { return s; } };
     const snapshotFriends = () => { try { writeFileSync(P("friends.json"), JSON.stringify(peer.friends(), null, 2)); } catch {} };
+    // Outbox pump: each line becomes one job; sent once, retried with back-off only after a failure,
+    // one job at a time per recipient (see outbox.mjs). An offline friend's text goes to Express.
+    // Until it starts it only answers `mesh withdraw`.
+    outbox = createOutbox({ peer, home, hasExpress: EXPRESS.length > 0, toUserid, log, name: NAME });
+    outbox.hold();
+    let pumping = false;
     const startOutbox = () => {
-      if (outbox || stopped) return;
+      if (pumping || stopped) return;
+      pumping = true;
       snapshotFriends();
       every(30000, snapshotFriends);
       // A friend's name/avatar/presence change shows in friends.json at once, not 30 s later.
       peer.onFriendInfo?.(() => { if (!stopped) snapshotFriends(); });
       peer.onFriendConnection?.(() => { if (!stopped) snapshotFriends(); });
-      // Outbox pump: each line becomes one job; sent once, retried with back-off only after a failure,
-      // one job at a time per recipient (see outbox.mjs). An offline friend's text goes to Express.
-      outbox = createOutbox({ peer, home, hasExpress: EXPRESS.length > 0, toUserid, log, name: NAME });
       outbox.start();
     };
 

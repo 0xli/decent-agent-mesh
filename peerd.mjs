@@ -10,6 +10,7 @@
 //                        {"type":"friend","to":"<address>","hello":"..."}
 //                        {"type":"accept","to":"<userid>"}
 //                        {"type":"file"|"inline-file",…}  run as send-file since 0.4.11 (the outcome is told)
+//                        {"type":"withdraw","file":<number>,"ref":"…"}  take a waiting file back (files-withdraw.mjs)
 //                        {"type":"diag","to":"<userid>"} or {"type":"diag","ids":[...]}  -> diag.json
 //                        {"type":"notify","to":"<userid>","text":"..."}  one push banner, never retried
 //   downloads/      <- files friends send; each also gets an inbox line {ts,from,text,file}

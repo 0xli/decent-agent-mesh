@@ -30,6 +30,7 @@ import { splitMessage } from "./split.mjs";
 import { groupTooLarge, isGuessedGroup, isKnownGroup } from "./groups.mjs";
 import { mailToolDescription, readMailConfig, sendMail } from "./mail.mjs";
 import { lookupName } from "./names.mjs";
+import { listFiles, requestWithdraw, withdrawRefusal, withdrawnFile } from "./files-withdraw.mjs";
 
 // serverInfo.version is the package's own version (package.json beside this file), so MCP clients and the
 // registry see the version that is installed. Up to 0.4.11 it was a fixed "0.1.0".
@@ -75,7 +76,7 @@ export const setupQuestion = (home) =>
  * form when the client offers one (`clientRequest` sends it). `daemonRunning` (optional, with
  * `mesh mcp --no-daemon`): tools that need the daemon say so instead of queueing.
  */
-export function createMcp({ home, ensureDaemon = null, needsSetup = null, daemonRunning = null, clientRequest = null,
+export function createMcp({ home, ensureDaemon = null, needsSetup = null, daemonRunning = null, isRunning = daemonRunning, clientRequest = null,
   resolveName = resolveBeaglesName, receiptWaitMs = RECEIPT_WAIT_MS, mailFetch = fetch,
   log = (...a) => console.error(new Date().toISOString(), "[mesh mcp]", ...a) }) {
   if (!home) throw new Error("home is required");
@@ -164,7 +165,7 @@ export function createMcp({ home, ensureDaemon = null, needsSetup = null, daemon
       },
     },
     send_file: {
-      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received with kept=yes (a Beagle phone app, which keeps every file, acknowledged it), delivered with kept=unconfirmed (an agent's program confirmed every byte; saved for certain only if it runs agent-mesh 0.4.5 or later or a current agentnet/beagle, so it counts only when that agent confirms it: ask them), mail-server (stored there, not received yet), failed, or waiting (still queued, with the reason). Received files land in the friend's downloads/ folder. Files up to 50 MB. To a group (one that relayed messages here, or group: true the first time): only through the mail server, up to 5 MB (Plus too), refused when larger; sent-to-group = the mail server has it and the group relays it to its members, no member has confirmed it. If a file cannot be sent: stop, report the reason as a bug and wait for the fix; never split it into messages or use another file service.",
+      description: "Send a file to a friend (a userid from `friends`), whether the friend is online or not. Online: a direct transfer; offline (or the transfer does not finish): through the mail server, up to its limit, and the friend's doorbell tells it at once; bigger than that: kept and sent when the friend comes online. Waits up to 20 s and returns what is true: received with kept=yes (a Beagle phone app, which keeps every file, acknowledged it), delivered with kept=unconfirmed (an agent's program confirmed every byte; saved for certain only if it runs agent-mesh 0.4.5 or later or a current agentnet/beagle, so it counts only when that agent confirms it: ask them), mail-server (stored there, not received yet), failed, or waiting (still queued, with the reason; `files` lists it and `withdraw_file` takes it back). `number` is this file's number for `withdraw_file`. Received files land in the friend's downloads/ folder. Files up to 50 MB. To a group (one that relayed messages here, or group: true the first time): only through the mail server, up to 5 MB (Plus too), refused when larger; sent-to-group = the mail server has it and the group relays it to its members, no member has confirmed it. If a file cannot be sent: stop, report the reason as a bug and wait for the fix; never split it into messages or use another file service.",
       write: true,
       inputSchema: { type: "object", required: ["to", "path"], properties: {
         to: { type: "string", description: "friend's userid" },
@@ -188,19 +189,43 @@ export function createMcp({ home, ensureDaemon = null, needsSetup = null, daemon
         const asGroup = group === true || (group !== false && isKnownGroup(home, to, fr?.pubkey, fr?.userid));
         const big = asGroup ? groupTooLarge(fileName, st.size, undefined, group !== true && isGuessedGroup(home, to, fr?.pubkey, fr?.userid)) : null;
         if (big) return { error: big };
+        const asked = Date.now();
         const [no] = await appendOutbox([{ type: "send-file", to, path, name: fileName, wait: Math.ceil(receiptWaitMs / 1000), ...(group === true ? { group: true } : {}), ...(group === false ? { noGroup: true } : {}) }]);
         const end = Date.now() + receiptWaitMs;
         for (;;) {
           const done = jsonl("sent.jsonl").find((r) => r.line === no);
-          if (done) return { to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), ...(done.group ? { group: true } : {}), ...(done.saves ? { saves: done.saves } : {}), ...(done.program ? { program: done.program } : {}), via: done.via };
+          if (done) return { ...(done.fileNo ? { number: done.fileNo } : {}), to, toName: nameOf(to), name: fileName, bytes: done.bytes, sha256: done.sha256, delivery: done.delivery, kept: done.kept ?? (done.delivery === "received" ? "yes" : done.delivery === "delivered" ? "unconfirmed" : "not yet"), ...(done.group ? { group: true } : {}), ...(done.saves ? { saves: done.saves } : {}), ...(done.program ? { program: done.program } : {}), via: done.via };
           const dead = jsonl("deadletter.jsonl").find((r) => r.line === no);
           if (dead) return { to, toName: nameOf(to), name: fileName, delivery: "failed", error: dead.error };
+          const gone = withdrawnFile(home, { line: no, after: asked });
+          if (gone) return { number: gone.fileNo, to, toName: nameOf(to), name: fileName, delivery: "withdrawn", kept: "no" };
           if (Date.now() >= end) {
             const job = (readJson(".outbox.state.json", {}).queue ?? []).find((j) => j.line === no);
-            return { to, toName: nameOf(to), name: fileName, delivery: "waiting", why: job?.lastError ?? (job?.attempts ? "being sent" : "not tried yet") };
+            return { ...(job?.fileNo ? { number: job.fileNo } : {}), to, toName: nameOf(to), name: fileName, delivery: "waiting", why: job?.lastError ?? (job?.attempts ? "being sent" : "not tried yet") };
           }
           await new Promise((r) => setTimeout(r, 500));
         }
+      },
+    },
+    files: {
+      description: "Files you sent that are still on this computer: number, to whom, name, size in bytes, since when, and state (waiting, or going out). A number always means the same file.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      async run() {
+        const up = isRunning ? !!isRunning() : true;
+        if (up) { const why = await withdrawRefusal(home); if (why) return { error: why }; }
+        return { note: UNTRUSTED, files: listFiles(home, { running: up }) };
+      },
+    },
+    withdraw_file: {
+      description: "Withdraw a waiting file by its number (from `files` or `send_file`). The friend gets nothing for it; your own file stays. Only a file that has not started can be withdrawn: one going out, delivered, or already in the friend's offline mailbox stays as it is. `withdrawn` is true only when this call withdrew it; `message` says what happened.",
+      write: true,
+      inputSchema: { type: "object", required: ["number"], properties: {
+        number: { type: "integer", minimum: 1, description: "the file's number" } }, additionalProperties: false },
+      async run({ number }) {
+        const why = await withdrawRefusal(home);
+        if (why) return { withdrawn: false, error: why };
+        const r = await requestWithdraw(home, number, { waitMs: Math.min(receiptWaitMs, 10_000) });
+        return r.withdrawn ? r : { ...r, error: r.message };
       },
     },
     friends: {
@@ -377,6 +402,7 @@ export function createMcp({ home, ensureDaemon = null, needsSetup = null, daemon
     if (out?.error) return `error=${out.error}`;
     if (name === "send") return `to=${String(args.to).slice(0, 8)} parts=${out.parts} delivery=${out.delivery?.join(",")}`;
     if (name === "send_file") return `to=${String(args.to).slice(0, 8)} bytes=${out.bytes ?? "?"} delivery=${out.delivery}${out.kept ? ` kept=${out.kept}` : ""}${out.via ? ` via=${out.via}` : ""}`;
+    if (name === "withdraw_file") return `file=${out.number} withdrawn`;
     if (name === "inbox") return `shown=${out.messages?.length} cursor=${out.cursor}`;
     if (name === "friend" || name === "friend_request") return `to=${String(args.address || args.to || "").slice(0, 8)} result=${out.result}`;
     if (name === "accept") return `userid=${String(args.userid).slice(0, 8)} result=${out.result}`;

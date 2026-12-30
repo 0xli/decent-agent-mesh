@@ -24,6 +24,8 @@
 //                                 send a file to a friend, online or offline (direct transfer, else
 //                                 the mail server); waits up to S s (default 20) and says what became
 //                                 of it. Received files land in <home>/downloads/
+//   mesh files [--json]           list files still waiting to go out, each with its number
+//   mesh withdraw <number> [--json] withdraw a waiting file (the daemon decides; files-withdraw.mjs)
 //   mesh mail [show] | set --from <addr>[,<addr>] [--rule <text>] | send --to <addr> --subject <s>
 //        (--text <t> | --text-file <path>) [--from <addr>] [--in-reply-to <id>] [--references <ids>] [--json]
 //                                 mail from this identity's own address through Beagle Mail (mail.mjs);
@@ -60,6 +62,7 @@ import { sentSummary, fileSummary } from "./outbox.mjs";
 import { splitMessage } from "./split.mjs";
 import { groupTooLarge, isGuessedGroup, isKnownGroup } from "./groups.mjs";
 import { homeHolder } from "./node.mjs";
+import { fileLine, listFiles, requestWithdraw, withdrawRefusal, withdrawnFile } from "./files-withdraw.mjs";
 
 // Leading global options: --id <name> picks a hosted identity, --host <dir> its host folder.
 const argv = process.argv.slice(2);
@@ -260,6 +263,7 @@ function fileOutcome(ref) {
   const pick = (f) => { const all = jsonl(f); for (let i = all.length - 1; i >= 0; i--) if (all[i].ref === ref) return all[i]; return null; };
   const done = pick("sent.jsonl"); if (done) return { done };
   const dead = pick("deadletter.jsonl"); if (dead) return { dead };
+  const gone = withdrawnFile(HOME, { ref }); if (gone) return { gone };
   return { job: outboxQueue().find((j) => j.cmd?.ref === ref) ?? null };
 }
 // One line about a send-file job still in the queue.
@@ -718,7 +722,7 @@ switch (cmd) {
     // "empty": the start then refuses with how to restore it, as before.
     const needsSetup = () => { if (running() || process.env.MESH_VIA) return false; try { return !checkKeyFile(HOME).exists; } catch { return false; } };
     if (o["no-daemon"]) await serveStdio({ home: HOME, daemonRunning: running });
-    else await serveStdio({ home: HOME, needsSetup, ensureDaemon: async () => { if (!running()) await start([]); } });
+    else await serveStdio({ home: HOME, needsSetup, isRunning: running, ensureDaemon: async () => { if (!running()) await start([]); } });
     break;
   }
   case "start": try { await start(a); } catch (e) { console.error(e.message); process.exit(1); } break;
@@ -904,17 +908,20 @@ switch (cmd) {
     }
     const end = Date.now() + wait * 1000;
     let r = fileOutcome(ref);
-    while (!r.done && !r.dead && Date.now() < end) { await sleep(500); r = fileOutcome(ref); }
+    while (!r.done && !r.dead && !r.gone && Date.now() < end) { await sleep(500); r = fileOutcome(ref); }
     // --json: one object; `delivery` and `kept` are separate fields so a "delivered" (an agent's
     // program confirmed it, kept unconfirmed) can never be read as "received".
-    const json = (obj, code) => { console.log(JSON.stringify({ to, toName: friendName(to) ?? null, name, bytes: st.size, ...obj })); process.exit(code); };
+    // The number `mesh withdraw` takes, once the daemon has given one.
+    const no = (r.done ?? r.dead ?? r.gone ?? r.job)?.fileNo;
+    const json = (obj, code) => { console.log(JSON.stringify({ ...(no ? { number: no } : {}), to, toName: friendName(to) ?? null, name, bytes: st.size, ...obj })); process.exit(code); };
+    if (r.gone) { if (o.json) json({ delivery: "withdrawn", kept: "no" }, 1); console.log(`withdrawn: ${what} -> ${who} was withdrawn and will not be sent (file ${no})`); process.exit(1); }
     if (r.done) {
       const d = r.done, sha = d.sha256 ? `, sha256 ${d.sha256.slice(0, 16)}…` : "";
       const code = d.delivery === "received" || d.delivery === "mail-server" || d.delivery === "sent-to-group" ? 0 : d.delivery === "delivered" ? 3 : 2;
       const kept = d.kept ?? (d.delivery === "received" ? "yes" : d.delivery === "delivered" ? "unconfirmed" : "not yet");
       if (o.json) json({ delivery: d.delivery, kept, ...(d.saves ? { saves: d.saves } : {}), ...(d.program ? { program: d.program } : {}), via: d.via ?? null, sha256: d.sha256 ?? null, ...(d.note ? { note: d.note } : {}) }, code);
       // A large file to a phone: said after the result line, whatever the result (PHONE_LIVE_PROVEN).
-      const say = (line) => { console.log(line); if (d.note && d.delivery !== "received") console.log(`note: ${d.note}`); };
+      const say = (line) => { console.log(no ? `${line} (file ${no})` : line); if (d.note && d.delivery !== "received") console.log(`note: ${d.note}`); };
       const how = d.via === "transfer" ? "by direct transfer, every byte acknowledged" : d.via === "live" ? "sent live, receipt from their client" : "picked up from the mail server, receipt from their client";
       if (d.delivery === "received") say(`received: ${what} -> ${who} (a Beagle phone app, which keeps every file), ${how}${sha}`);
       else if (d.delivery === "delivered" && d.saves === "yes") say(`delivered, kept UNCONFIRMED: ${what} -> ${who}, ${how}. Their program (${d.program}) saves the files it receives; kept is confirmed only when they confirm it is in their downloads${sha}`);
@@ -927,8 +934,27 @@ switch (cmd) {
     }
     if (r.dead) { if (o.json) json({ delivery: "failed", kept: "no", error: r.dead.error }, 1); console.log(`NOT sent: ${what} -> ${who}: ${r.dead.error}`); process.exit(1); }
     if (o.json) json({ delivery: "waiting", kept: "not yet", why: waitingWhy(r.job) }, 2);
-    console.log(`not sent yet after ${wait} s: ${what} -> ${who}: ${waitingWhy(r.job)}. It stays queued and goes as soon as it can; mesh status shows it.`);
+    console.log(`not sent yet after ${wait} s: ${what} -> ${who}: ${waitingWhy(r.job)}. It stays queued and goes as soon as it can; mesh status shows it.${no ? ` To take it back: mesh withdraw ${no}` : ""}`);
     process.exit(2);
+  }
+  case "files": case "withdraw": {
+    const o = flags(a, { json: "bool" });
+    if (o._.length !== (cmd === "files" ? 0 : 1)) { console.error(cmd === "files" ? "usage: mesh files [--json]" : "usage: mesh withdraw <number> [--json]   (mesh files lists the numbers)"); process.exit(1); }
+    needHome();
+    const fail = (why) => { if (o.json) console.log(JSON.stringify({ ...(cmd === "withdraw" ? { withdrawn: false } : {}), error: why })); else console.error(why); process.exit(1); };
+    const up = !!(daemonPid() || foreignDaemon() || hostLock());
+    if (up) { const why = await withdrawRefusal(HOME); if (why) fail(why); }
+    if (cmd === "files") {
+      const list = listFiles(HOME, { running: up });
+      if (o.json) console.log(JSON.stringify(list, null, 2));
+      else if (!list.length) console.log("no files waiting");
+      else for (const f of list) console.log(fileLine(f));
+      break;
+    }
+    if (!up) fail("the daemon is not running, so nothing was withdrawn; start it with mesh start");
+    const res = await requestWithdraw(HOME, o._[0]);
+    console.log(o.json ? JSON.stringify(res) : res.message);
+    process.exit(res.withdrawn ? 0 : 1);
   }
   case "mail": {
     const { readMailConfig, writeMailConfig, sendMail, MAIL_FILE } = await import("./mail.mjs");
@@ -1011,6 +1037,9 @@ switch (cmd) {
              Exit 0 = received or on the mail server, 2 = not yet, 1 = failed,
              3 = delivered, kept unconfirmed: an agent's program confirmed it; ask them.
              --json prints one object with separate "delivery" and "kept" fields.)
+            mesh files [--json]   (files still waiting here: number, friend, name, size, since, state)
+            mesh withdraw <number> [--json]   (take back a file that has not started; the friend gets
+             nothing. A file going out, delivered or in the mailbox stays. Exit 0 = withdrawn, 1 = not)
             received files: <home>/downloads/<time>-<name>, with a line in the inbox
             If a file cannot be sent: stop, report the reason this command printed as a bug, and
             wait for the fix. Do not split it into messages, use another file service, copy it
@@ -1026,7 +1055,7 @@ switch (cmd) {
   web view: mesh web [--port 8770]   (read-only, 127.0.0.1 only)
   network:  mesh probe [--json]   (what this host can reach; which level, L0-L3, to use)
   MCP:      mesh mcp   (MCP server on stdio; client config {"command":"mesh","args":["mcp"]};
-                        tools status whoami inbox send send_file friends friend friend_request accept,
+                        tools status whoami inbox send send_file files withdraw_file friends friend friend_request accept,
                         and send_mail when <home>/mail.json lists this identity's mail addresses;
                         starts the daemon if it is not running. The first time, with no identity here yet,
                         it makes none and starts nothing until the user says yes (tool \`setup\`).

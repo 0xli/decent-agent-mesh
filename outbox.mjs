@@ -25,12 +25,17 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { diagCommand, notifyCommand } from "./commands.mjs";
-import { dropWaitingCopy, sendFileAnyWay } from "./files-send.mjs";
+import { dropWaitingCopy, dropWithdrawnCopy, mayHaveLeft, sendFileAnyWay } from "./files-send.mjs";
+import { fileBytes, fileNameOf, isFileCmd, MAY_HAVE_LEFT, parseFileNo, WITHDRAW } from "./files-withdraw.mjs";
 
 // The command types this outbox runs. The daemon writes them into status.json ("commands"), and
 // the `mesh` command line refuses a type the running daemon does not list (an older daemon put
 // an unknown type into deadletter.jsonl while the command line said "queued").
-export const OUTBOX_COMMANDS = ["send", "friend", "accept", "file", "inline-file", "send-file", "diag", "notify"];
+export const OUTBOX_COMMANDS = ["send", "friend", "accept", "file", "inline-file", "send-file", "diag", "notify", WITHDRAW];
+const KEEP_WITHDRAWN = 500, KEEP_ANSWERS = 50; // records kept in .outbox.state.json
+// The newest outbox of each home in this process (a mesh host starts an identity again): a late
+// end of an older one's attempt must not write its old queue back over a withdrawal.
+const owners = new Map();
 
 export const OUTBOX_DEFAULTS = {
   tickMs: 1500,
@@ -148,7 +153,8 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   const CURSOR = P(".outbox.cursor");
   const iso = () => new Date().toISOString();
   const running = new Set(); // jobs with an attempt in progress
-  let timer;
+  let timer, holdTimer, unsaved = false;
+  const leftOver = [];
 
   function readLines() {
     if (!existsSync(OUTBOX)) return [];
@@ -164,7 +170,10 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     if (existsSync(STATE)) {
       try {
         const s = JSON.parse(readFileSync(STATE, "utf8"));
-        if (Number.isInteger(s.cursor) && Array.isArray(s.queue)) { for (const j of s.queue) delete j.runningSince; return s; }
+        if (Number.isInteger(s.cursor) && Array.isArray(s.queue)) {
+          for (const j of s.queue) { delete j.runningSince; if (isFileCmd(j.cmd)) j.mayHaveLeft = mayHaveLeft(j); }
+          return s;
+        }
       } catch (e) { log(`outbox: ${STATE} unreadable (${e.message}); rebuilding from .outbox.cursor`); }
     }
     // Upgrade from 0.1.x (only a cursor was kept), or the first run ever: a fresh
@@ -177,8 +186,24 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   }
 
   const state = load();
+  const me = {};
+  owners.set(STATE, me);
+  const jsonl = (f) => { try { return readFileSync(P(f), "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
+
+  // The next file number. With no counter in the state, go on after the highest one on record.
+  function nextFileNo() {
+    if (!Number.isInteger(state.fileSeq)) {
+      state.fileSeq = 0;
+      for (const x of [...jsonl("sent.jsonl"), ...jsonl("deadletter.jsonl"), ...state.queue, ...(state.withdrawn ?? [])]) {
+        if (Number.isInteger(x?.fileNo) && x.fileNo > state.fileSeq) state.fileSeq = x.fileNo;
+      }
+    }
+    return ++state.fileSeq;
+  }
+  for (const j of state.queue) if (isFileCmd(j.cmd) && !Number.isInteger(j.fileNo)) j.fileNo = nextFileNo();
 
   function save() {
+    if (owners.get(STATE) !== me) return;
     const tmp = `${STATE}.tmp`;
     writeFileSync(tmp, JSON.stringify(state));
     renameSync(tmp, STATE);
@@ -213,20 +238,79 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       state.cursor = lines.length;
       changed = true;
     }
+    const copies = [];
     for (; state.cursor < lines.length; state.cursor++) {
       changed = true;
       const line = state.cursor;
       let cmd;
       try { cmd = JSON.parse(lines[line]); } catch { deadLetter({ line, raw: lines[line] }, "not valid JSON"); continue; }
       if (!cmd || typeof cmd !== "object") { deadLetter({ line, raw: lines[line] }, "not a command object"); continue; }
+      // Decided here, in the same synchronous step that reads the lines and before tick() starts
+      // any job: a file is either withdrawn or started, never both.
+      if (cmd.type === WITHDRAW) { const copy = withdraw(cmd, line); if (copy) copies.push(copy); continue; }
       cmd = asSendFile(cmd);
       const job = { line, cmd, key: keyOf(cmd), attempts: 0, firstAt: Date.now(), nextAt: 0 };
       if (cmd.type === "send" || cmd.type === "send-file") job.deliveryId = newDeliveryId();
+      if (cmd.type === "send-file") { job.fileNo = nextFileNo(); job.mayHaveLeft = false; }
       state.queue.push(job);
       log(`QUEUED ${label(job)}`);
     }
-    if (changed) save();
+    leftOver.push(...copies);
+    if (changed) unsaved = true;
+    if (unsaved) { save(); unsaved = false; }
+    for (const c of leftOver.splice(0)) removeCopy(c); // only once the withdrawal is on disk
   }
+
+  function removeCopy(w) {
+    if (!w.copy) return;
+    dropWithdrawnCopy(home, w.copy, { original: w.original, inUse: state.queue.flatMap((j) => [j.file?.waiting, j.cmd?.path]) });
+    delete w.copy; delete w.original; // forgotten at the next save
+  }
+
+  // `mesh withdraw <number>`: take a file that is not going out off the queue. Returns the record
+  // whose copy is to be removed after the save.
+  function withdraw(cmd, line) {
+    const n = parseFileNo(cmd.file);
+    if (Number.isFinite(cmd.until) && Date.now() > cmd.until) { log(`WITHDRAW line ${line}: request for file ${cmd.file} came too late; dropped`); return null; }
+    const nameOf = (to) => {
+      try { const u = userOf({ to }); return peer.friends().find((x) => x.pubkey === u || x.userid === u)?.name || null; } catch { return null; }
+    };
+    const answer = (result, f = {}) => {
+      const a = { req: typeof cmd.ref === "string" ? cmd.ref : null, result, number: n,
+        ...(f.name !== undefined ? { to: f.to ?? null, toName: nameOf(f.to), name: f.name, bytes: f.bytes ?? null } : {}),
+        ...(f.note ? { note: f.note } : {}), ...(f.why ? { why: f.why } : {}) };
+      state.answers = [...(state.answers ?? []), a].slice(-KEEP_ANSWERS);
+      log(`WITHDRAW file ${n ?? cmd.file}: ${result}`);
+    };
+    if (n === null) { answer("no-such-file"); return null; }
+    const finished = (r) => answer(r.delivery === "mail-server" || r.delivery === "sent-to-group" ? "mailbox" : r.delivery === "unconfirmed" ? "unconfirmed" : "delivered",
+      { to: r.to, name: r.name ?? "file", bytes: r.bytes });
+    const receipt = () => jsonl("sent.jsonl").findLast((x) => x.fileNo === n && x.type === "send-file");
+    const job = state.queue.find((j) => j.fileNo === n && isFileCmd(j.cmd));
+    if (job) {
+      const f = { to: String(job.cmd.to ?? ""), name: fileNameOf(job.cmd), bytes: fileBytes(job) };
+      if (running.has(job)) { answer("going-out", f); return null; }
+      // The daemon stopped between writing the receipt and saving the queue: it went out.
+      const r = job.attempts ? receipt() : null;
+      if (r) { finished(r); return null; }
+      state.queue.splice(state.queue.indexOf(job), 1);
+      const w = { fileNo: n, line: job.line, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}), ...f, at: Date.now(),
+        ...(job.file?.waiting ? { copy: job.file.waiting, original: job.cmd.path } : {}) };
+      state.withdrawn = [...(state.withdrawn ?? []), w].slice(-KEEP_WITHDRAWN);
+      answer("withdrawn", { ...f, ...(mayHaveLeft(job) ? { note: MAY_HAVE_LEFT } : {}) });
+      return w;
+    }
+    const w = (state.withdrawn ?? []).find((x) => x.fileNo === n);
+    if (w) { answer("already-withdrawn", w); return null; }
+    const r = receipt();
+    if (r) { finished(r); return null; }
+    const d = jsonl("deadletter.jsonl").findLast((x) => x.fileNo === n);
+    if (d) { answer("given-up", { to: d.cmd?.to, name: fileNameOf(d.cmd), why: d.error }); return null; }
+    answer("no-such-file");
+    return null;
+  }
+  // A withdrawal saved just before the daemon stopped: its copy goes now.
+  for (const w of state.withdrawn ?? []) removeCopy(w);
 
   const sendText = (to, text, deliveryId) => deliverText({ peer, to, text, deliveryId, hasExpress, cfg, log });
 
@@ -297,6 +381,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       if (job.cmd.ref) receipt.ref = job.cmd.ref;
       if (job.cmd.as) receipt.as = job.cmd.as;
       if (job.file?.tried?.length) receipt.tried = job.file.tried;
+      if (job.fileNo) receipt.fileNo = job.fileNo;
       appendFileSync(P("sent.jsonl"), JSON.stringify(receipt) + "\n");
       lateFileNotice(job, delivery === "received" ? `received: %f, ${extra.via === "transfer" ? "by direct transfer" : `their client confirmed it (${extra.via})`}`
         : delivery === "mail-server" ? "left on the mail server: %f; not received yet, the friend picks it up when back online"
@@ -310,11 +395,11 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
       job.lastError = msg;
       if (e?.permanent || PERMANENT.test(msg)) {
         drop(job);
-        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}) }, msg);
+        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}), ...(job.fileNo ? { fileNo: job.fileNo } : {}) }, msg);
         lateFileNotice(job, `NOT sent: %f: ${msg}`);
       } else if (Date.now() - job.firstAt >= cfg.giveUpMs) {
         drop(job);
-        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}) }, `gave up after ${job.attempts} attempts: ${msg}`);
+        deadLetter({ line: job.line, cmd: job.cmd, attempts: job.attempts, ...(job.cmd.ref ? { ref: job.cmd.ref } : {}), ...(job.fileNo ? { fileNo: job.fileNo } : {}) }, `gave up after ${job.attempts} attempts: ${msg}`);
         lateFileNotice(job, `NOT sent: %f: gave up after ${job.attempts} attempts: ${msg}`);
       } else {
         const wait = backoff(job.attempts);
@@ -334,6 +419,7 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
   }
 
   function tick() {
+    if (owners.get(STATE) !== me) return;
     try { ingest(); } catch (e) { log(`outbox read failed: ${e.message}`); }
     const now = Date.now();
     const perKey = new Map();
@@ -375,9 +461,19 @@ export function createOutbox({ peer, home, hasExpress, toUserid = (s) => s, log 
     }
   }
 
+  // Before start() (the daemon is still joining): answer withdraw requests, send nothing.
+  function serve() {
+    if (timer || owners.get(STATE) !== me) return;
+    try {
+      const asked = readLines().slice(state.cursor).some((l) => { if (!l.includes(WITHDRAW)) return false; try { return JSON.parse(l)?.type === WITHDRAW; } catch { return false; } });
+      if (asked || unsaved) ingest();
+    } catch (e) { log(`outbox read failed: ${e.message}`); }
+  }
+
   return {
-    start() { if (!timer) { tick(); timer = setInterval(tick, cfg.tickMs); } },
-    stop() { clearInterval(timer); timer = undefined; },
+    start() { clearInterval(holdTimer); holdTimer = undefined; if (!timer) { tick(); timer = setInterval(tick, cfg.tickMs); } },
+    hold() { if (!timer && !holdTimer) { serve(); holdTimer = setInterval(serve, cfg.tickMs); } },
+    stop() { clearInterval(timer); timer = undefined; clearInterval(holdTimer); holdTimer = undefined; },
     tick,
     pending: () => state.queue.map((j) => ({ ...j })),
     commands: OUTBOX_COMMANDS,

@@ -29,8 +29,8 @@
 // Uses @decentnetwork/peer calls that exist already: no new packet, no wire change, no
 // friend-rule change.
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { contentTypeForFileName } from "@decentnetwork/peer";
 import { FILE_MAX, isFriend } from "./commands.mjs";
 import { forgetGroup, groupTooLarge, isGuessedGroup, isKnownGroup, rememberGroup } from "./groups.mjs";
@@ -160,6 +160,7 @@ export async function sendFileAnyWay({ peer, cmd, job, to, hasExpress, home, cfg
   const cfg = { ...SEND_FILE_DEFAULTS, ...over };
   const data = readSource(cmd, job);
   const sha = sha256(data);
+  job.bytes = data.length; // for `mesh files`
   // What this job has tried so far; kept in the outbox state across retries and restarts.
   if (!job.file || job.file.sha256 !== sha) job.file = { sha256: sha, tried: [], ...(job.file?.waiting ? { waiting: job.file.waiting } : {}) };
   try {
@@ -211,6 +212,31 @@ function keepWaitingCopy({ home, job, data, cfg, log, why }) {
 export function dropWaitingCopy(job) {
   if (job?.file?.waiting) { try { unlinkSync(job.file.waiting); } catch {} delete job.file.waiting; }
 }
+/**
+ * Delete the waiting copy of a withdrawn job. Only a file the daemon itself made in
+ * <home>/files-waiting/ is deleted: never the user's own file, never a copy another job uses.
+ */
+export function dropWithdrawnCopy(home, copy, { original, inUse = [] } = {}) {
+  if (!copy) return;
+  const dir = join(home, "files-waiting"), name = basename(String(copy));
+  if (basename(dirname(String(copy))) !== "files-waiting" || !/^\d+-[0-9a-f]{16}$/.test(name)) return;
+  const path = join(dir, name);
+  const real = (p) => { try { return realpathSync(String(p)); } catch { return resolve(String(p)); } };
+  if (original && real(original) === real(path)) return;
+  if (inUse.some((p) => p && real(p) === real(path))) return;
+  try { if (lstatSync(dir).isDirectory() && lstatSync(path).isFile()) unlinkSync(path); } catch {}
+}
+
+// Whether an earlier try may have reached the friend or the mailbox (kept on the job, outside
+// job.file, which starts over when the content changes). `mesh withdraw` says so.
+const mayLeave = (job) => { const before = job.mayHaveLeft === true; job.mayHaveLeft = true; return () => { if (!before) delete job.mayHaveLeft; }; };
+/** For a job an older daemon left: the same guess from what it recorded. */
+export function mayHaveLeft(job) {
+  if (job.mayHaveLeft !== undefined) return job.mayHaveLeft === true;
+  const t = job.file?.transfer;
+  return t?.acked > 0 || /^no end after/.test(String(t?.reason ?? "")) || !!job.file?.now
+    || /^(the live send did not go through|the mail server did not take it)/.test(String(job.lastError ?? ""));
+}
 const mb = (n) => `${(n / 1048576).toFixed(n < 10 * 1048576 ? 1 : 0)} MB`;
 
 // Which receipts prove the file was kept. The receiving SDK (peer 0.1.197 and earlier) takes a
@@ -243,7 +269,7 @@ function outcome(f, via, base, extra = {}) {
 /** A file to a group: one post of the offline file message to the mail server, which the group
  *  pulls and relays to every member. "sent-to-group" = the mail server has it; no member has
  *  confirmed anything. Never a direct transfer or an inline message (a group relays that as text). */
-async function sendToGroup({ peer, id, name, data, hasExpress, job, base, note, log, guessed }) {
+async function sendToGroup({ peer, id, name, data, hasExpress, job, base, note, log, guessed, progress }) {
   const big = groupTooLarge(name, data.length, contentTypeForFileName(name), guessed);
   if (big) throw permanent(big);
   if (typeof peer.sendFileViaExpress !== "function") throw permanent("files cannot be sent to a group on this connection (mesh start --via)");
@@ -252,6 +278,8 @@ async function sendToGroup({ peer, id, name, data, hasExpress, job, base, note, 
   job.friendWasOnline = true;
   note("group");
   log(`SEND-FILE ${id}: ${name} ${data.length} bytes to a group, through the mail server`);
+  mayLeave(job);
+  try { progress(); } catch {}
   try {
     await peer.sendFileViaExpress(id, { name, data });
   } catch (e) {
@@ -284,7 +312,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
   if (cmd.noGroup !== true && (cmd.group === true || isKnownGroup(home, id, f.userid))) {
     if (cmd.group === true && rememberGroup(home, f.userid ?? id, "--group")) log(`GROUP ${id}: remembered as a group (send-file --group)`);
     const guessed = cmd.group !== true && isGuessedGroup(home, id, f.userid);
-    return sendToGroup({ peer, id, name, data, hasExpress, job, base, note, log, guessed });
+    return sendToGroup({ peer, id, name, data, hasExpress, job, base, note, log, guessed, progress });
   }
 
   const native = typeof peer.isNativeFriend === "function" && peer.isNativeFriend(id);
@@ -306,11 +334,13 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
     catch (e) { state.transfer = { reason: e?.message ?? String(e) }; }
     if (fileId) {
       note("transfer");
+      const unsent = mayLeave(job);
       step("transfer", data.length);
       const t0 = Date.now();
       log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
       const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
       if (r.ok) return outcome(f, "transfer", base, { ms: Date.now() - t0 });
+      if (!r.acked && !/^no end after/.test(String(r.reason))) unsent();
       state.transfer = { reason: r.reason, acked: r.acked, ...(r.refused ? { refused: true } : {}), ...(r.error ? { error: r.error } : {}) };
       log(`SEND-FILE ${id}: ${name} transfer ended at ${r.acked}/${data.length} bytes (${r.reason})`);
     } else if (!state.transfer) state.transfer = { reason: "no transfer slot (or the friend went offline)" };
@@ -339,6 +369,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
   }
   if (live || (hasExpress && !overHard && !state.overLimit)) {
     const way = live ? "live" : "mail-server";
+    const unsent = mayLeave(job);
     step(way, envelope.length);
     try {
       if (native) {
@@ -370,6 +401,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
         throw new Error(live ? `the live send did not go through: ${msg}; trying again`
           : `the mail server did not take it: ${msg} (the upload broke off or the server did not answer); trying again`);
       }
+      unsent(); // refused whole: nothing of this try is out there
       state.overLimit = true;
       noteMailRefused(home, envelope.length);
       log(`SEND-FILE ${id}: ${name} is over the mail server's limit (${msg})`);
