@@ -11,12 +11,8 @@
 //      text with a delivery id that is fixed for this job. Online it goes live; offline it is
 //      stored on the mail server (Express), and the friend's doorbell tells it at once. A receipt
 //      (the friend's text ACK) within inlineAckMs = received; otherwise it is on the mail server.
-//   3. over the mail server's limit (it answers 413, or the envelope is past the hard 16 MiB) and
-//      the friend not online -> the job stays queued and is run again as soon as the friend is
-//      online (outbox.mjs): a direct transfer, or the live inline message. The limit is the mail
-//      server's only; it never holds back a live message (feedback#362).
-//   A Beagle phone app (native friend) cannot take a transfer: inline only (peer.sendInlineFile),
-//   so at most one message (MAIL_HARD_MAX); a larger file is refused at once as too large for a phone.
+//   3. A file that does not fit a message waits for an online friend and uses a transfer.
+//   The peer library learns whether a phone speaks DNFT1 from its answer to the offer.
 //   When a "live" try finds no live session, the SDK posts to the mail server instead; if that is
 //   refused (413) the job waits until the friend has been offline and is back (job.waitNextOnline),
 //   so the same megabytes are not uploaded again and again while the friend stays "online".
@@ -43,9 +39,7 @@ export const SEND_FILE_DEFAULTS = {
 // The mail server never takes a message over 16 MiB - 4 KiB of plaintext (express offline_limits
 // HARD_PLUS_MAX); free senders get 5 MiB. Past the hard cap nothing is posted at all.
 export const MAIL_HARD_MAX = 16 * 1024 * 1024 - 4 * 1024;
-// A live message carries at most 16 MiB (peer's CARRIER_MAX_APP_BULKMSG_LEN); MAIL_HARD_MAX, 4 KiB
-// less, is used as the one cap for every message, live or stored. A phone app takes a file only as
-// one message, so it gets at most about 12 MB of file.
+// A conservative raw-file estimate for one envelope, retained for callers displaying limits.
 export const PHONE_FILE_MAX = Math.floor((MAIL_HARD_MAX - 512) * 3 / 4);
 // What a phone app has been seen to take live (closed lab, 2026-12-27: peer 0.1.199 to the
 // native core, two runs each, direct and relay, no loss and 1 % loss): 4 MB arrived every time,
@@ -111,6 +105,14 @@ export function inlineEnvelope(name, data, type = inlineFileType(name)) {
   const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
   const base = dot > 0 ? name.slice(0, dot) : name;
   return JSON.stringify({ data: Buffer.from(data).toString("base64"), fileExtension: ext, fileName: base, type });
+}
+
+// sendTextUntilAck wraps the JSON in another JSON object and base64url encodes it.
+// Native inline sends can use that path too (protoVersion >= 2 or a peer option),
+// with an SDK-generated ID. Reserve 32 ASCII bytes for that ID.
+export function wrappedInlineBytes(envelope, id) {
+  const body = JSON.stringify({ t: "msg", id, text: envelope });
+  return Buffer.byteLength("\x1eDNPACK1:") + Math.ceil(Buffer.byteLength(body) * 4 / 3);
 }
 
 // One listener set per peer: our sends' file-complete / file-cancel, by friend and fileId.
@@ -317,7 +319,10 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
 
   const native = typeof peer.isNativeFriend === "function" && peer.isNativeFriend(id);
   if (native) state.phone = true; else delete state.phone;
-  if (native && data.length > PHONE_LIVE_PROVEN) {
+  const envelope = inlineEnvelope(name, data);
+  const overHard = Buffer.byteLength(envelope) > MAIL_HARD_MAX ||
+    wrappedInlineBytes(envelope, native ? "x".repeat(32) : deliveryId) > 16 * 1024 * 1024;
+  if (native && !overHard && data.length > PHONE_LIVE_PROVEN) {
     base.note = phoneSizeNote(data.length);
     if (state.phoneNote !== base.note) log(`SEND-FILE ${id}: ${name}: ${base.note}`);
     state.phoneNote = base.note;
@@ -327,9 +332,11 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
   // found it offline; a friend that is online and still refuses is retried with the usual back-off.
   job.friendWasOnline = online;
 
-  // 1. Direct transfer.
-  if (!native && online && typeof peer.sendFile === "function") {
+  // Offer oversized files to phones too. The peer library alternates transports
+  // until an answer pins the right one; an unanswered offer proves no capability.
+  if ((!native || overHard) && online && typeof peer.sendFile === "function") {
     let fileId = null;
+    delete state.transfer;
     try { fileId = peer.sendFile(id, data, { name, fileId: sha }); }
     catch (e) { state.transfer = { reason: e?.message ?? String(e) }; }
     if (fileId) {
@@ -347,14 +354,6 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
   }
 
   // 2. Inline, live or on the mail server.
-  const envelope = inlineEnvelope(name, data);
-  // Past MAIL_HARD_MAX no message carries it, live or on the mail server: only a direct transfer
-  // can. A Beagle phone app takes a file only as one message, so such a file can never reach a
-  // phone: say so now, instead of "kept until the friend is online" for days.
-  const overHard = envelope.length > MAIL_HARD_MAX;
-  if (native && overHard) {
-    throw permanent(`too large for a phone: ${mb(data.length)} (${envelope.length} bytes encoded). A Beagle phone app takes a file only as one message, at most about ${mb(PHONE_FILE_MAX)}; it cannot take a direct transfer`);
-  }
   // A transfer that just died means the friend is not really there, whatever its status still
   // says: then the mail server, not a live try.
   const gone = /timeout|peer-offline|no-response/.test(String(state.transfer?.reason ?? ""));
@@ -415,7 +414,15 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
       }
     }
   }
-  if (overHard) state.overLimit = true;
+  if (overHard) {
+    state.overLimit = true;
+    if (native && online && state.transfer && !state.transfer.refused) {
+      job.waitOnline = true;
+      job.waitNextOnline = true;
+      const reason = state.transfer.reason === "no-response" ? "the phone did not answer the file offer" : `the file transfer did not finish (${state.transfer.reason})`;
+      throw new Error(`${reason}; not sent yet, waits for the friend to come online again`);
+    }
+  }
 
   // 3. Nothing took it. A transfer the friend's program refused while the friend is online (KILL,
   // e.g. over its size limit) is a refusal, not a network fault: tried once more, then given up,
@@ -426,7 +433,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
     throw new Error("the friend's program refused it; trying once more");
   }
   job.waitOnline = true;
-  const why = state.overLimit ? `over the mail server's limit (${data.length} bytes)`
+  const why = overHard ? `too large for one message (${data.length} bytes)` : state.overLimit ? `over the mail server's limit (${data.length} bytes)`
     : !hasExpress ? "no mail server configured" : state.transfer?.reason ?? "not sent";
-  throw new Error(`${why}; kept until the friend is online${native ? ", then sent live" : " for a direct transfer"}`);
+  throw new Error(`${why}; kept until the friend is online${native && !overHard ? ", then sent live" : " for a direct transfer"}`);
 }

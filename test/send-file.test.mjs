@@ -6,10 +6,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, connect } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createOutbox as create, OUTBOX_COMMANDS, fileSummary } from "../outbox.mjs";
-import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS, PHONE_FILE_MAX, PHONE_LIVE_PROVEN } from "../files-send.mjs";
+import { inlineEnvelope, keepsFiles, savesFiles, MAIL_HARD_MAX, MAIL_LIMIT_TTL_MS, PHONE_FILE_MAX, PHONE_LIVE_PROVEN, wrappedInlineBytes } from "../files-send.mjs";
 import { safeFileName, saveIncomingFile } from "../commands.mjs";
 
 const MESH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "mesh");
@@ -54,7 +55,7 @@ function fakePeer({ friends, transfer = () => "complete", inline = async () => (
       calls.push({ fn: "transfer", to, name: o.name, fileId: o.fileId, bytes: data.length });
       if (what === null) return null;
       setTimeout(() => {
-        on.progress?.({ friendId: to, fileId: o.fileId, received: Math.floor(data.length / 2), total: data.length, sending: true });
+        if (what !== "no-response") on.progress?.({ friendId: to, fileId: o.fileId, received: Math.floor(data.length / 2), total: data.length, sending: true });
         if (what === "complete") on.complete?.({ friendId: to, fileId: o.fileId, name: o.name, size: data.length, sending: true });
         else on.cancel?.({ friendId: to, fileId: o.fileId, sending: true, ...(what === "kill" ? {} : { reason: what }) });
       }, 5);
@@ -231,7 +232,7 @@ test("a friend that is online and keeps refusing is not retried in a loop", asyn
   assert.ok(peer.calls.filter((c) => c.fn === "transfer").length <= 3, `${peer.calls.length} calls`);
 });
 
-test("a Beagle phone app gets the inline file only (it cannot take a transfer)", async () => {
+test("a small file to a phone uses inline", async () => {
   const h = home(), peer = fakePeer({ friends: [{ pubkey: N, status: "online", platform: "android" }] });
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
   h.put({ type: "send-file", to: N, path: h.file("p.png", "png"), ref: "r8" });
@@ -743,15 +744,64 @@ test("#362 phone online, the live send breaks off (no 413): stays queued and is 
   assert.equal(h.dead().length, 0);
 });
 
-test("#362 a file past one message to a phone: refused at once as too large for a phone, not 'kept until the friend is online'", async () => {
-  for (const status of ["online", "offline"]) {
-    const h = home(), peer = fakePeer({ friends: PHONE(status) });
-    createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
-    h.put({ type: "send-file", to: N, path: h.file("long.mp4", Buffer.alloc(PHONE_FILE_MAX + 1024, 5)), ref: "p5" });
-    await until(() => h.dead().length === 1, 4000, `dead letter (${status})`);
-    assert.match(h.dead()[0].error, /^too large for a phone: 12 MB .*at most about 12 MB; it cannot take a direct transfer/);
-    assert.equal(peer.calls.length, 0, "nothing uploaded");
-  }
+test("second encoding alone can push a phone message over the bulk limit", async () => {
+  const data = Buffer.alloc(9_500_000);
+  const envelope = inlineEnvelope("large.bin", data);
+  assert.ok(Buffer.byteLength(envelope) < MAIL_HARD_MAX);
+  assert.ok(wrappedInlineBytes(envelope, "x".repeat(32)) > 16 * 1024 * 1024);
+  const h = home(), peer = fakePeer({ friends: PHONE("online") });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("large.bin", data) });
+  await until(() => h.sent().length === 1, 6000);
+  assert.deepEqual(peer.calls.map(c => c.fn), ["transfer"]);
+});
+
+test("large phone file: an offer answered by a new app completes", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("online") });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("large.bin", Buffer.alloc(12_000_000)), ref: "large" });
+  await until(() => h.sent().length === 1, 6000);
+  assert.equal(h.sent()[0].via, "transfer");
+  assert.deepEqual(peer.calls.map(c => c.fn), ["transfer"]);
+});
+
+test("large phone file: unanswered offer waits for the next online event", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("online"), transfer: () => "no-response" });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("large.bin", Buffer.alloc(12_000_000)) });
+  await until(() => h.state().queue[0]?.lastError, 6000);
+  assert.match(h.state().queue[0].lastError, /phone did not answer the file offer; not sent yet/);
+  assert.equal(h.state().queue[0].waitNextOnline, true);
+  await sleep(600);
+  assert.deepEqual(peer.calls.map(c => c.fn), ["transfer"]);
+});
+
+test("large offline phone waits without an upload, then gets a transfer", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("offline") });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("large.bin", Buffer.alloc(12_000_000)) });
+  await until(() => h.state().queue[0]?.lastError, 6000);
+  assert.match(h.state().queue[0].lastError, /too large for one message/);
+  assert.equal(peer.calls.length, 0);
+  peer.fr[0].status = "online";
+  await until(() => h.sent().length === 1, 6000);
+  assert.equal(h.sent()[0].via, "transfer");
+});
+
+test("file above the file limit fails once without sending", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("online") });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("huge.bin", Buffer.alloc(50 * 1024 * 1024 + 1)) });
+  await until(() => h.dead().length === 1, 6000);
+  assert.match(h.dead()[0].error, /file too large/);
+  assert.equal(peer.calls.length, 0);
+});
+
+test("second encoding is counted in UTF-8 bytes", () => {
+  const envelope = inlineEnvelope('文".txt', Buffer.alloc(100));
+  const id = "fixed-id";
+  const actual = "\x1eDNPACK1:" + Buffer.from(JSON.stringify({ t: "msg", id, text: envelope })).toString("base64url");
+  assert.equal(wrappedInlineBytes(envelope, id), Buffer.byteLength(actual));
 });
 
 test("#362 while a long live send runs, mesh status says what is going on (saved during the send)", async () => {
@@ -796,4 +846,25 @@ test("a file of 4 MB or less to a phone carries no size note", async () => {
   await until(() => h.sent().length === 1, 4000, "receipt");
   assert.equal(h.sent()[0].delivery, "received");
   assert.equal(h.sent()[0].note, undefined);
+});
+
+// Optional transport integration using only a local fake, never a live daemon.
+test("loopback fake phone answers an oversized file offer", { skip: process.env.MESH_TEST_PORT !== "1" }, async t => {
+  const server = createServer(socket => {
+    socket.once("data", chunk => { assert.equal(chunk.toString(), "offer"); socket.end("accepted"); });
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(() => server.close());
+  const h = home(), peer = fakePeer({ friends: PHONE("online") });
+  let complete;
+  peer.onFileComplete = cb => { complete = cb; };
+  peer.sendFile = (to, data, opts) => {
+    const socket = connect(server.address().port, "127.0.0.1", () => socket.write("offer"));
+    socket.once("data", chunk => { if (chunk.toString() === "accepted") complete({ friendId: to, fileId: opts.fileId, sending: true }); });
+    return opts.fileId;
+  };
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("large.bin", Buffer.alloc(12_000_000)) });
+  await until(() => h.sent().length === 1, 6000);
+  assert.equal(h.sent()[0].via, "transfer");
 });
