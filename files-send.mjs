@@ -334,7 +334,10 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
 
   // Offer oversized files to phones too. The peer library alternates transports
   // until an answer pins the right one; an unanswered offer proves no capability.
-  if ((!native || overHard) && online && typeof peer.sendFile === "function") {
+  if ((!native || overHard || data.length > PHONE_LIVE_PROVEN) && online && typeof peer.sendFile === "function") {
+    const guarded = native && !overHard && data.length > PHONE_LIVE_PROVEN;
+    const previouslyTransferOnly = state.transferOnly === true;
+    if (guarded) { state.transferOnly = true; progress(); }
     let fileId = null;
     delete state.transfer;
     try { fileId = peer.sendFile(id, data, { name, fileId: sha }); }
@@ -346,18 +349,21 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
       const t0 = Date.now();
       log(`SEND-FILE ${id}: ${name} ${data.length} bytes, direct transfer ${fileId.slice(0, 12)}`);
       const r = await transfers(peer).wait(id, fileId, cfg.transferMaxMs);
-      if (r.ok) return outcome(f, "transfer", base, { ms: Date.now() - t0 });
+      if (r.ok) { delete base.note; delete state.phoneNote; return outcome(f, "transfer", base, { ms: Date.now() - t0 }); }
       if (!r.acked && !/^no end after/.test(String(r.reason))) unsent();
+      if (guarded && !previouslyTransferOnly && r.reason === "no-response" && !r.acked) { delete state.transferOnly; progress(); }
       state.transfer = { reason: r.reason, acked: r.acked, ...(r.refused ? { refused: true } : {}), ...(r.error ? { error: r.error } : {}) };
       log(`SEND-FILE ${id}: ${name} transfer ended at ${r.acked}/${data.length} bytes (${r.reason})`);
-    } else if (!state.transfer) state.transfer = { reason: "no transfer slot (or the friend went offline)" };
+    } else {
+      if (!state.transfer) state.transfer = { reason: "no transfer slot (or the friend went offline)" };
+    }
   }
 
   // 2. Inline, live or on the mail server.
   // A transfer that just died means the friend is not really there, whatever its status still
   // says: then the mail server, not a live try.
   const gone = /timeout|peer-offline|no-response/.test(String(state.transfer?.reason ?? ""));
-  const live = online && !gone && !overHard;
+  const live = online && (!gone || (native && state.transfer?.reason === "no-response" && !state.transferOnly)) && !overHard;
   // The mail server's limit (this job's own 413, or one remembered within 24 h) holds only for the
   // mail server. A friend that is online gets the live message whatever the mail server refused
   // before (feedback#362: an 8 MB file to a phone that came online was never tried live).
@@ -366,7 +372,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
     state.overLimit = true;
     log(`SEND-FILE ${id}: ${name} ${data.length} bytes (${envelope.length} encoded) not uploaded: the mail server refused ${refusedBefore} encoded bytes within the last 24 h`);
   }
-  if (live || (hasExpress && !overHard && !state.overLimit)) {
+  if (!state.transferOnly && (live || (hasExpress && !overHard && !state.overLimit))) {
     const way = live ? "live" : "mail-server";
     const unsent = mayLeave(job);
     step(way, envelope.length);
@@ -433,6 +439,7 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
     throw new Error("the friend's program refused it; trying once more");
   }
   job.waitOnline = true;
+  if (state.transferOnly) throw new Error("the file transfer did not finish; kept until the friend is online for a direct transfer");
   const why = overHard ? `too large for one message (${data.length} bytes)` : state.overLimit ? `over the mail server's limit (${data.length} bytes)`
     : !hasExpress ? "no mail server configured" : state.transfer?.reason ?? "not sent";
   throw new Error(`${why}; kept until the friend is online${native && !overHard ? ", then sent live" : " for a direct transfer"}`);

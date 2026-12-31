@@ -825,7 +825,7 @@ test("a file over the 4 MB a phone is proven to take live: still sent, with a pl
   const h = cliHome();
   writeFileSync(join(h.dir, "friends.json"), JSON.stringify([{ pubkey: N, userid: N, name: "Pat", status: "online" }]));
   let finish;
-  const peer = fakePeer({ friends: PHONE("online"), phoneInline: () => new Promise((r) => { finish = () => r({ delivery: "accepted" }); }) });
+  const peer = fakePeer({ friends: PHONE("online"), transfer: () => "no-response", phoneInline: () => new Promise((r) => { finish = () => r({ delivery: "accepted" }); }) });
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
   h.put({ type: "send-file", to: N, path: h.file("big.mp4", Buffer.alloc(PHONE_LIVE_PROVEN + 2_000_000, 7)), ref: "p7" });
   await until(() => finish, 4000, "live send started");
@@ -836,7 +836,7 @@ test("a file over the 4 MB a phone is proven to take live: still sent, with a pl
   assert.equal(h.sent()[0].delivery, "unconfirmed");
   assert.match(h.sent()[0].note, /^5\.7 MB is more than the 4 MB .*If they do not confirm it, tell them, and send a smaller version \(compressed\)$/);
   assert.equal(h.dead().length, 0, "not refused");
-  assert.equal(peer.calls.length, 1);
+  assert.deepEqual(peer.calls.map(c => c.fn), ["transfer", "native-inline"]);
 });
 
 test("a file of 4 MB or less to a phone carries no size note", async () => {
@@ -846,10 +846,52 @@ test("a file of 4 MB or less to a phone carries no size note", async () => {
   await until(() => h.sent().length === 1, 4000, "receipt");
   assert.equal(h.sent()[0].delivery, "received");
   assert.equal(h.sent()[0].note, undefined);
+  assert.deepEqual(peer.calls.map(c => c.fn), ["native-inline"]);
+});
+
+test("phone message-sized file: accepted offer sends only a transfer", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("online") });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("offer.bin", Buffer.alloc(PHONE_LIVE_PROVEN + 1)) });
+  await until(() => h.sent().length === 1, 6000);
+  assert.equal(h.sent()[0].via, "transfer");
+  assert.deepEqual(peer.calls.map(c => c.fn), ["transfer"]);
+});
+
+for (const reason of ["kill", "peer-offline"]) {
+  test(`phone message-sized file: ${reason} never sends an inline copy`, async () => {
+    const h = home(), peer = fakePeer({ friends: PHONE("online"), transfer: () => reason });
+    createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 60_000 }).start();
+    h.put({ type: "send-file", to: N, path: h.file("offer.bin", Buffer.alloc(PHONE_LIVE_PROVEN + 1)) });
+    await until(() => h.state().queue[0]?.lastError, 6000);
+    peer.fr[0].status = "offline";
+    await sleep(250);
+    assert.deepEqual(peer.calls.map(c => c.fn), ["transfer"]);
+    assert.equal(h.state().queue[0].file.transferOnly, true);
+  });
+}
+
+test("phone message-sized file: offline still uses the mail server", async () => {
+  const h = home(), peer = fakePeer({ friends: PHONE("offline"), phoneInline: async () => ({ delivery: "offline" }) });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
+  h.put({ type: "send-file", to: N, path: h.file("offline.bin", Buffer.alloc(PHONE_LIVE_PROVEN + 1)) });
+  await until(() => h.sent().length === 1, 6000);
+  assert.equal(h.sent()[0].via, "mail-server");
+  assert.deepEqual(peer.calls.map(c => c.fn), ["native-inline"]);
+});
+
+test("an interrupted phone transfer followed by no answer never sends a message", async () => {
+  const h = home(); let offers = 0;
+  const peer = fakePeer({ friends: PHONE("online"), transfer: () => offers++ ? "no-response" : "peer-offline" });
+  createOutbox({ peer, home: h.dir, hasExpress: true, ...fast, retryBaseMs: 100, retryMaxMs: 100 }).start();
+  h.put({ type: "send-file", to: N, path: h.file("retry.bin", Buffer.alloc(PHONE_LIVE_PROVEN + 1)) });
+  await until(() => offers >= 2 && h.state().queue[0]?.lastError, 6000);
+  assert.ok(peer.calls.every(c => c.fn === "transfer"));
+  assert.equal(h.state().queue[0].file.transferOnly, true);
 });
 
 // Optional transport integration using only a local fake, never a live daemon.
-test("loopback fake phone answers an oversized file offer", { skip: process.env.MESH_TEST_PORT !== "1" }, async t => {
+test("loopback fake phone answers a message-sized file offer", { skip: process.env.MESH_TEST_PORT !== "1" }, async t => {
   const server = createServer(socket => {
     socket.once("data", chunk => { assert.equal(chunk.toString(), "offer"); socket.end("accepted"); });
   });
@@ -864,7 +906,7 @@ test("loopback fake phone answers an oversized file offer", { skip: process.env.
     return opts.fileId;
   };
   createOutbox({ peer, home: h.dir, hasExpress: true, ...fast }).start();
-  h.put({ type: "send-file", to: N, path: h.file("large.bin", Buffer.alloc(12_000_000)) });
+  h.put({ type: "send-file", to: N, path: h.file("large.bin", Buffer.alloc(PHONE_LIVE_PROVEN + 1)) });
   await until(() => h.sent().length === 1, 6000);
   assert.equal(h.sent()[0].via, "transfer");
 });

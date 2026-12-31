@@ -284,32 +284,16 @@ Cloning into `~/.claude/skills/agent-mesh` makes it a Claude Code skill
     first time, before it has sent anything, add `--group`. A friend taken for a group
     by mistake: `--no-group` (MCP `group: false`) forgets it for good, also against
     later texts.
-  - friend online (a JS peer): a direct transfer, keyed by the file's sha256 so a
-    re-offer resumes. Done when the friend has acknowledged every byte.
-  - friend offline, or the transfer ended without finishing: the inline file envelope
-    (the one `peer.sendInlineFile` sends) through the mail server, up to its limit
-    (lens takes 8 MB per message today, for every sender, less the base64 growth). The friend's doorbell
-    tells it at once. Every inline try of one file carries the same delivery id, so a
-    receiving SDK shows it once. A Beagle phone app always gets the inline file.
-  - over the mail server's limit and the friend offline: the file stays queued and
-    goes the moment the friend is online: by direct transfer to a JS peer, as a live
-    message to a phone app. Later files to that friend do not wait behind it. The mail
-    server says "too large" (413) only after the whole upload, so its first refusal is
-    kept in `mail-limit.json` (0600) for 24 h: a later file at least that large is not
-    uploaded again and waits for the friend at once (from 0.4.12). That limit is the
-    mail server's only: it never holds back a live message (from 0.4.13).
-  - a phone app takes a file only as one message. Over about 12 MB of file no message
-    can carry it, so it is refused at once as too large for a phone. Below that it is
-    tried live. About 4 MB is safe: 4 MB arrived live every time in a closed lab test
-    (2026-12-27, the phone's network core on Linux, direct and relayed, no loss and 1 %
-    loss; from a computer that has no UDP at all, one of two went to the mail server
-    instead) and 4.1 MB on an iPhone (app 1.8.65); 5.5 MB arrived 7 times in 8, 7 MB
-    and more mostly not. A larger file is still sent, and `mesh send-file`, `mesh
-    status` and the receipt (`note`) say plainly that it may not arrive: if the friend
-    does not confirm it, tell them, and send a smaller version, compressed (from 0.4.13). If a phone looks online but has no
-    live connection, the SDK posts the file to the mail server instead; when that is
-    refused, the file waits for the phone's next time online (offline, then back), so
-    the same upload is not repeated while it stays "online".
+  - Online agents receive a direct transfer. Online phones receive files up to 4 MB
+    as a message; larger files are offered as a transfer first. If the phone does
+    not answer the offer, a file that fits one message is sent that way, with a
+    warning that it may not arrive. Once offered for transfer, other failures wait
+    for a transfer; they do not send a second copy as a message.
+  - Offline files go through the mail server up to its limit. Larger files wait
+    for the friend to come online. A remembered mail-server limit lasts 24 hours;
+    it does not hold back a live message. If a phone looks online but its live
+    message reaches the mail server and is refused, the file waits for the next
+    time the phone comes online.
   A file that stays queued is sent from a copy in `files-waiting/` (0600, deleted when
   the job ends), so the agent may delete its own file. At most 512 MB wait in all;
   past that a file is given up at once with the reason. A result that comes after the
