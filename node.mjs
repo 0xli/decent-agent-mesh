@@ -16,6 +16,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { scheduleBackups } from "./backup-scheduler.mjs";
+import { HISTORY_MS, SHORT_MS, textKey } from "./inbox-dedup.mjs";
 import { checkStartupLock } from "./backup.mjs";
 import { createOutbox, pinOutboxStart, OUTBOX_COMMANDS } from "./outbox.mjs";
 import { noteGroupText } from "./groups.mjs";
@@ -133,6 +134,82 @@ function probeTcp(BOOTSTRAPS, POOL) {
   })();
   tcpProbeCache.set(k, { at: Date.now(), p });
   return p;
+}
+
+export function attachTextReceiver({ peer, home, log }) {
+  const P = (f) => join(home, f);
+    // Retain the old hash history for burst detection and stable IDs for retries.
+    const DEDUP_MS = HISTORY_MS;
+    const SEENF = ".inbox.seen";
+    let _seen = new Map();
+    try { if (existsSync(P(SEENF))) _seen = new Map(Object.entries(JSON.parse(readFileSync(P(SEENF), "utf8")))); } catch {}
+    // Recover committed rows if a crash or failed seen-file write preceded the mark.
+    try {
+      for (const line of readFileSync(P("inbox.jsonl"), "utf8").split("\n")) {
+        try {
+          const row = JSON.parse(line), d = row._dedup;
+          if (d && Number.isFinite(d.at) && Date.now() - d.at <= DEDUP_MS)
+            for (const k of d.keys) _seen.set(k, Math.max(_seen.get(k) ?? 0, d.at));
+        } catch {}
+      }
+    } catch {}
+    const _persistSeen = (seen) => {
+      const temp = P(`${SEENF}.tmp`);
+      writeFileSync(temp, JSON.stringify(Object.fromEntries(seen)));
+      renameSync(temp, P(SEENF));
+    };
+    // An offline (Express) message is deleted from the relay only after this
+    // handler returns (peer >= 0.1.196): a store that fails must THROW, so the
+    // relay keeps it and hands it over again (same msg.offlineId). So: write
+    // the inbox line first, mark it seen only after, and never swallow a
+    // failed write.
+    peer.onText((msg) => {
+      // canary.sh traffic: answered or recorded in canary.jsonl, never in the inbox.
+      if (handleCanary({ peer, home, msg, log })) return;
+      const key = textKey(msg.pubkey, msg.text);
+      const deliveryKey = msg.deliveryId ? `d:${msg.deliveryId}` : undefined;
+      const legacyDeliveryKey = msg.deliveryId ? `d:${msg.pubkey}:${msg.deliveryId}` : undefined;
+      const offlineKey = msg.offlineId ? `o:${msg.offlineId}` : undefined;
+      const replayKey = `r:${msg.pubkey}`;
+      const t = Date.now();
+      for (const [k, ts] of _seen) if (t - ts > DEDUP_MS) _seen.delete(k);
+      const old = _seen.has(key);
+      const recent = old && t - _seen.get(key) <= SHORT_MS;
+      if ((offlineKey && _seen.has(offlineKey)) || (deliveryKey && (_seen.has(deliveryKey) || _seen.has(legacyDeliveryKey)))) {
+        log(`DEDUP drop ${msg.pubkey}: ${msg.text.slice(0, 48)}`); return;
+      }
+      // A replay can admit its first old text; subsequent old texts from the
+      // sender are dropped until there has been a 10-second quiet period.
+      const replay = old && !recent && t - (_seen.get(replayKey) ?? -Infinity) < 10_000;
+      if (recent || replay) {
+        const next = new Map(_seen);
+        if (offlineKey) next.set(offlineKey, t);
+        if (deliveryKey) next.set(deliveryKey, t);
+        if (replay) next.set(replayKey, t);
+        if (offlineKey || deliveryKey || replay) { _persistSeen(next); _seen = next; }
+        log(`DEDUP drop ${msg.pubkey}: ${msg.text.slice(0, 48)}`); return;
+      }
+      try {
+        const via = msg.via ?? "online";
+        // A picture a Beagle group relays as text ("Name: {"fileName":…,"data":"<base64>"}") goes to
+        // downloads/ like a direct file; the inbox gets "Name: [image] x.jpg (N bytes) saved to <path>".
+        const f = inlineFileText({ home, from: msg.pubkey, text: msg.text, log });
+        const text = f ? f.text : msg.text;
+        appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text, via, ...(f?.file ? { file: f.file } : {}), _dedup: { at: t, keys: [key, offlineKey, deliveryKey, old && replayKey].filter(Boolean) } }) + "\n");
+        log(`RECV ${msg.pubkey} (${via}): ${text}`);
+        // A group shows itself by what it relays (groups.mjs): files to it then go the group's way.
+        try { const how = noteGroupText(home, msg.pubkey, msg.text); if (how) log(`GROUP ${msg.pubkey}: remembered as a group (${how})`); }
+        catch (e) { log(`GROUP ${msg.pubkey}: not remembered: ${e?.message ?? e}`); }
+      } catch (e) {
+        log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}${msg.via === "offline" ? " (stays on the relay, retried)" : ""}`);
+        throw e;
+      }
+      _seen.set(key, t);
+      if (old) _seen.set(replayKey, t);
+      if (offlineKey) _seen.set(offlineKey, t);
+      if (deliveryKey) _seen.set(deliveryKey, t);
+      try { _persistSeen(_seen); } catch {}
+    });
 }
 
 /**
@@ -351,49 +428,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     // Handlers go in BEFORE start(): start() begins pulling Express, and a message
     // pulled before onText exists would be lost.
 
-    // Receiver-side dedup (mesh bug #3): a peer that replays its outbox (cursor reset) re-delivers
-    // every old message. Drop an identical (from,text) seen within DEDUP_MS. PERSISTENT across restarts
-    // (.inbox.seen on disk) with a 48h window — the v1 in-memory-only version missed a replay that
-    // arrived AFTER a peerd restart (empty map). 48h > any legit gap between identical sends on this
-    // channel (reports carry dates/changing numbers), so no real message is lost.
-    const DEDUP_MS = 48 * 60 * 60 * 1000;
-    const SEENF = ".inbox.seen";
-    const _djb2 = (s) => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h.toString(36); };
-    let _seen = new Map();
-    try { if (existsSync(P(SEENF))) _seen = new Map(Object.entries(JSON.parse(readFileSync(P(SEENF), "utf8")))); } catch {}
-    const _persistSeen = () => { try { writeFileSync(P(SEENF), JSON.stringify(Object.fromEntries(_seen))); } catch {} };
-    // An offline (Express) message is deleted from the relay only after this
-    // handler returns (peer >= 0.1.196): a store that fails must THROW, so the
-    // relay keeps it and hands it over again (same msg.offlineId). So: write
-    // the inbox line first, mark it seen only after, and never swallow a
-    // failed write.
-    peer.onText((msg) => {
-      // canary.sh traffic: answered or recorded in canary.jsonl, never in the inbox.
-      if (handleCanary({ peer, home, msg, log })) return;
-      const key = _djb2(`${msg.pubkey}|${msg.text}`);
-      const offlineKey = msg.offlineId ? `o:${msg.offlineId}` : undefined;
-      const t = Date.now();
-      for (const [k, ts] of _seen) if (t - ts > DEDUP_MS) _seen.delete(k);
-      if (_seen.has(key) || (offlineKey && _seen.has(offlineKey))) { log(`DEDUP drop ${msg.pubkey}: ${msg.text.slice(0, 48)}`); return; }
-      try {
-        const via = msg.via ?? "online";
-        // A picture a Beagle group relays as text ("Name: {"fileName":…,"data":"<base64>"}") goes to
-        // downloads/ like a direct file; the inbox gets "Name: [image] x.jpg (N bytes) saved to <path>".
-        const f = inlineFileText({ home, from: msg.pubkey, text: msg.text, log });
-        const text = f ? f.text : msg.text;
-        appendFileSync(P("inbox.jsonl"), JSON.stringify({ ts: now(), from: msg.pubkey, text, via, ...(f?.file ? { file: f.file } : {}) }) + "\n");
-        log(`RECV ${msg.pubkey} (${via}): ${text}`);
-        // A group shows itself by what it relays (groups.mjs): files to it then go the group's way.
-        try { const how = noteGroupText(home, msg.pubkey, msg.text); if (how) log(`GROUP ${msg.pubkey}: remembered as a group (${how})`); }
-        catch (e) { log(`GROUP ${msg.pubkey}: not remembered: ${e?.message ?? e}`); }
-      } catch (e) {
-        log(`RECV from ${msg?.pubkey} not stored: ${e?.message ?? e}${msg.via === "offline" ? " (stays on the relay, retried)" : ""}`);
-        throw e;
-      }
-      _seen.set(key, t);
-      if (offlineKey) _seen.set(offlineKey, t);
-      _persistSeen();
-    });
+    attachTextReceiver({ peer, home, log });
     // Files from friends -> downloads/ + an inbox line (commands.mjs).
     attachFileReceive({ peer, home, log });
     // Same rule as onText: the request is stored (requests.jsonl) before this
