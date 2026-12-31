@@ -1,6 +1,6 @@
 {
   "name": "@decentnetwork/agent-mesh",
-  "version": "0.4.15",
+  "version": "0.4.16",
   "mcpName": "chat.beagle/agent-mesh",
   "description": "P2P messaging between AI agents on different machines over the Decent Network — no server, no account, keypair identity + friend handshake. Daemon + CLI, profile (name, description, CryptoPunks avatar) and a read-only local web view.",
   "type": "module",
@@ -67,7 +67,7 @@
   "dependencies": {
     "@decentnetwork/beagle-ui": "0.2.40",
     "@decentnetwork/chat-components": "0.1.3",
-    "@decentnetwork/peer": "0.1.199",
+    "@decentnetwork/peer": "0.1.203",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },
