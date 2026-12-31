@@ -51,6 +51,7 @@
 //                                 `mesh --id <name> stop` stops that identity only
 //   --host <dir> / MESH_HOST_DIR  the host folder (default ~/.decent-mesh-host)
 // DECENT_PEER_HOME=<a hosted home> works too: start/stop/restart then go through its host.
+import { createBackup, listBackups, checkBackup, restoreBackup, newestBackupName, withBackupLock, checkStartupLock } from "./backup.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, copyFileSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -292,7 +293,8 @@ const port = (v, dflt) => {
 };
 
 // Throws when the daemon cannot be started (the CLI prints it and exits 1; `mesh mcp` reports it).
-async function start(args) {
+async function start(args) { if (hosted()) { await checkStartupLock(HOME); return startLocked(args); } return withBackupLock(HOME, () => startLocked(args)); }
+async function startLocked(args) {
   const o = flags(args, { web: "bool", port: "value", via: "value" });
   const h = hosted();
   if (h) return startHosted(h, o);
@@ -302,7 +304,7 @@ async function start(args) {
   const f = foreignDaemon();
   if (f) throw new Error(foreignMsg(f));
   mkdirSync(HOME, { recursive: true, mode: 0o700 });
-  const env = { ...process.env, DECENT_PEER_HOME: HOME };
+  const env = { ...process.env, DECENT_PEER_HOME: HOME, MESH_START_LOCK_PARENT: String(process.pid) };
   if (o.web || o.port) env.MESH_WEB_PORT = String(port(o.port, 8770));
   // Behind an HTTPS proxy, let Node's fetch and WebSocket use it (Node 24+), so
   // the relay bridge and the offline mailbox can get out (RESTRICTED-NETWORKS.md).
@@ -728,6 +730,23 @@ switch (cmd) {
   case "start": try { await start(a); } catch (e) { console.error(e.message); process.exit(1); } break;
   case "stop": await stop(); break;
   case "restart": { await stop(); try { await start(a); } catch (e) { console.error(e.message); process.exit(1); } break; }
+  case "backup": {
+    try {
+      needHome();
+      const action = a[0];
+      if (!action) { const b = await createBackup(HOME); console.log(b.skipped ? `backup skipped: ${b.skipped}` : `backup saved: ${b.name}`); if (b.skipped) process.exitCode = 1; }
+      else if (action === "list" && a.length === 1) { const list = await listBackups(HOME); console.log(list.length ? list.map(b => `${b.name}  ${b.friends} friends  ${b.messages} messages  ${b.size} bytes`).join("\n") : "no good backups"); }
+      else if (action === "check" && a.length <= 2) { const name = a[1] || await newestBackupName(HOME); if (!name) throw Error("no good backup found"); const checked = await checkBackup(HOME, name); console.log(`backup OK: ${name}`); for (const [file, meta] of Object.entries(checked.files)) if (meta.badLines?.length) console.log(`${file}: bad lines ${meta.badLines.join(", ")}`); }
+      else if (action === "restore") {
+        const o = flags(a.slice(1), { "friends-only": "bool", all: "bool" });
+        if (o._.length !== 1) throw Error("usage: mesh backup restore <date> [--friends-only] [--all]");
+        const r = await restoreBackup(HOME, o._[0], { all: !!o.all, friendsOnly: !!o["friends-only"], assertStopped: async () => { if (daemonPid() || foreignDaemon() || hostLock() || homeHolder(HOME)) throw Error("stop the daemon before restoring"); } });
+        console.log(`current state saved: ${r.before}`);
+        if (r.missing.length) console.log(`${o.all ? "restored" : "not restored (use --all)"}: ${r.missing.map(f => f.name ? `${f.name} (${f.id})` : f.id).join(", ")}`); else console.log("no missing friends");
+      } else throw Error("usage: mesh backup [list|check [date]|restore <date> [--friends-only] [--all]]");
+    } catch (e) { console.error(`backup: ${e.message}`); process.exitCode = 1; }
+    break;
+  }
   case "status": {
     const pid = daemonPid();
     const s = status();
@@ -765,6 +784,8 @@ switch (cmd) {
         console.log(`         "${j.cmd.name || basename(String(j.cmd.path))}"${size} -> ${friendName(j.cmd.to) ?? j.cmd.to}: ${waitingWhy(j)}`);
       }
     }
+    const latestBackup = (await listBackups(HOME))[0];
+    console.log(`backup   ${latestBackup ? `${Math.max(0, Math.floor((Date.now() - Date.parse(latestBackup.created)) / 3600000))}h ago (${latestBackup.name})` : "none"}`);
     console.log(`log      ${P("peerd.log")}`);
     break;
   }
@@ -1031,6 +1052,7 @@ switch (cmd) {
   profile:  mesh profile [--name <text>] [--description <text>] [--avatar <punk id>|none] [--clear]
   friends:  mesh id | friend <address|name> [hello] | requests | accept <userid> | friends
   messages: mesh send <userid> <text> | inbox [--json] | peek [--json]
+  backup:   mesh backup | mesh backup list | mesh backup check [date] | mesh backup restore <date> [--all]   (daily by itself; restore only while stopped)
   files:    mesh send-file <userid> <path> [--name <name>] [--group | --no-group] [--wait 20] [--json]
             (online: direct transfer; offline: the mail server, up to its limit; bigger: kept until
              they are online. Prints received / left on the mail server / not sent yet and why.

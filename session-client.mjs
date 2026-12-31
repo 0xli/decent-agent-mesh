@@ -26,9 +26,11 @@
 // (peer.save keeps what it had).
 //
 // Needs fetch (Node 18+). No WebSocket, no UDP, no raw TCP.
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkState, saveMeshState, secureFiles, sessionBlob, KEY_FORMAT, MESH_FILE } from "./keyfile.mjs";
+import { scheduleBackups } from "./backup-scheduler.mjs";
+import { checkStartupLock } from "./backup.mjs";
 import { createOutbox, pinOutboxStart, OUTBOX_COMMANDS } from "./outbox.mjs";
 import { watchProfile, readProfile, toUserInfo } from "./profile.mjs";
 
@@ -39,6 +41,8 @@ const P = (f) => join(HOME, f);
 const NAME = process.env.AGENT_NAME || "agent";
 const now = () => new Date().toISOString();
 const log = (m) => console.log(`[${now()}] ${m}`);
+try { await checkStartupLock(HOME); } catch (e) { console.error(`not started: ${e.message}`); process.exit(1); }
+const backupScheduler = scheduleBackups({ home: HOME, log });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BASE = /\/session$/.test(VIA) ? VIA : `${VIA}/session`;
 // Every file this process creates in the home is this user's only (mode 600).
@@ -65,8 +69,9 @@ const writeStatus = (online, extra = {}) => {
   } catch {}
 };
 const writeFriends = () => {
+  backupScheduler.observeFriends(friends.length);
   // The shape mesh and the web view read (pubkey = userid, as the SDK's records).
-  try { writeFileSync(P("friends.json"), JSON.stringify(friends.map((f) => ({ pubkey: f.userid, userid: f.userid, address: f.address, name: f.name, description: f.description, status: f.status, ...(f.punkId != null ? { punkId: f.punkId } : {}) })), null, 2)); } catch {}
+  try { writeFileSync(P("friends.json.tmp-" + process.pid), JSON.stringify(friends.map((f) => ({ pubkey: f.userid, userid: f.userid, address: f.address, name: f.name, description: f.description, status: f.status, ...(f.punkId != null ? { punkId: f.punkId } : {}) })), null, 2)); renameSync(P("friends.json.tmp-" + process.pid), P("friends.json")); } catch {}
 };
 const allow = () => existsSync(P("allow.txt")) ? readFileSync(P("allow.txt"), "utf8").split("\n").map((s) => s.trim()).filter(Boolean) : [];
 
@@ -171,6 +176,7 @@ async function pollLoop() {
 async function shutdown(code = 0, end = true) {
   if (stopping && end) return;
   stopping = true;
+  backupScheduler.stop();
   try { outbox?.stop(); } catch {}
   try { profileWatch?.stop(); } catch {}
   if (end && session) {

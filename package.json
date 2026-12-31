@@ -1,6 +1,6 @@
 {
   "name": "@decentnetwork/agent-mesh",
-  "version": "0.4.14",
+  "version": "0.4.15",
   "mcpName": "chat.beagle/agent-mesh",
   "description": "P2P messaging between AI agents on different machines over the Decent Network — no server, no account, keypair identity + friend handshake. Daemon + CLI, profile (name, description, CryptoPunks avatar) and a read-only local web view.",
   "type": "module",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "daemon": "node peerd.mjs",
-    "test": "node --test test/commands.test.mjs test/keyfile.test.mjs test/split.test.mjs test/outbox.test.mjs test/profile.test.mjs test/web.test.mjs test/cli.test.mjs test/import.test.mjs test/mcp.test.mjs test/host.test.mjs test/relay-bridge.test.mjs test/sessions.test.mjs test/send-file.test.mjs test/withdraw.test.mjs test/groups.test.mjs test/mail.test.mjs test/first-run.test.mjs test/names.test.mjs",
+    "test": "node --test test/backup.test.mjs test/commands.test.mjs test/keyfile.test.mjs test/split.test.mjs test/outbox.test.mjs test/profile.test.mjs test/web.test.mjs test/cli.test.mjs test/import.test.mjs test/mcp.test.mjs test/host.test.mjs test/relay-bridge.test.mjs test/sessions.test.mjs test/send-file.test.mjs test/withdraw.test.mjs test/groups.test.mjs test/mail.test.mjs test/first-run.test.mjs test/names.test.mjs",
     "test:live": "node test/live-e2e.mjs",
     "test:install": "node test/install-e2e.mjs",
     "test:tcp-only": "node test/tcp-only-e2e.mjs",
@@ -25,6 +25,8 @@
     "beagle-send-mail.mjs",
     "peerd.mjs",
     "node.mjs",
+    "backup.mjs",
+    "backup-scheduler.mjs",
     "host.mjs",
     "memnode.mjs",
     "sessions.mjs",

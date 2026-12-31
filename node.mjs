@@ -12,9 +12,11 @@
 // This file adds no packet, packet ID or friend rule: each identity calls
 // Peer.create with its own keyFile and the same options peerd always passed,
 // and auto-accepts only what its own allow.txt lists.
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { join } from "node:path";
+import { scheduleBackups } from "./backup-scheduler.mjs";
+import { checkStartupLock } from "./backup.mjs";
 import { createOutbox, pinOutboxStart, OUTBOX_COMMANDS } from "./outbox.mjs";
 import { noteGroupText } from "./groups.mjs";
 import { attachFileReceive, handleCanary, inlineFileText } from "./commands.mjs";
@@ -153,7 +155,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
   const P = (f) => join(home, f);
   const NAME = name;
   let stopped = false;
-  let peer = null, outbox = null, profileWatch = null, web = null;
+  let peer = null, outbox = null, profileWatch = null, web = null, backupScheduler = null;
   const timers = [];
   const wakers = new Set();
   // A sleep that ends at once when the node is stopped (start() then returns).
@@ -181,6 +183,8 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
       ...(TCP_ONLY ? { tcpOnly: true, tcpRelays: relaysUp(), tcpReachable: TCP_REACHABLE, ...(RELAY_BRIDGE ? { relayBridge: RELAY_BRIDGE, relayBridgeVia: RELAY_BRIDGE_VIA } : {}) } : {}), ts: now() }, null, 2));
 
   async function start() {
+    await checkStartupLock(home);
+    backupScheduler = scheduleBackups({ home, log });
     // The key file first: never let the SDK make a new identity while the old key may
     // still be here under another name (peer.save.prev, .bak-*), or when peer.save is
     // damaged (the SDK replaces a key file that is not JSON). Throws with how to restore.
@@ -446,7 +450,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     // The outbox (friend requests, messages, accepts) and the friends snapshot.
     // Started once: in mailbox-only mode before the join, otherwise right after it.
     const toUserid = (s) => { try { return carrierIdFromAddress(s); } catch { return s; } };
-    const snapshotFriends = () => { try { writeFileSync(P("friends.json"), JSON.stringify(peer.friends(), null, 2)); } catch {} };
+    const snapshotFriends = () => { try { const friends = peer.friends(); backupScheduler?.observeFriends(friends.length); writeFileSync(P("friends.json.tmp-" + process.pid), JSON.stringify(friends, null, 2)); renameSync(P("friends.json.tmp-" + process.pid), P("friends.json")); } catch {} };
     // Outbox pump: each line becomes one job; sent once, retried with back-off only after a failure,
     // one job at a time per recipient (see outbox.mjs). An offline friend's text goes to Express.
     // Until it starts it only answers `mesh withdraw`.
@@ -550,6 +554,7 @@ export function createNode({ home, name, log, env = process.env, webPort = null,
     wakers.clear();
     stopP = (async () => {
       for (const t of timers) clearInterval(t); // also clears the mailbox timeout
+      try { await backupScheduler?.stop(); } catch {}
       try { outbox?.stop(); } catch {}
       try { profileWatch?.stop(); } catch {}
       try { await web?.close(); } catch {}

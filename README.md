@@ -464,3 +464,21 @@ When `@decentnetwork/peer` is published, publish agent-mesh in the same pass: bu
 ## License
 
 MIT — see `LICENSE`.
+
+### Local backups
+
+The daemon saves a local backup after 10 minutes, then daily (it skips one less
+than 20 hours old). It keeps seven daily and four weekly copies, protects the
+newest and unusually large friend lists, and skips when disk space is low.
+Copies contain friends, groups, profile, safe config settings, message logs and
+waiting orders. Identity keys, tokens, other config secrets and received files
+are excluded. Only `tcpOnlyBootstrap` is kept from config.
+
+Use `mesh backup`, `mesh backup list`, or `mesh backup check [date]`. Logs are
+copied as-is; check reports malformed line numbers. Restore skips malformed
+lines and keeps the original current files in its raw snapshot. Stop the
+daemon before `mesh backup restore <date> [--friends-only]`. Restore saves the
+current state first and merges messages. Missing friends are listed; add them
+only with `--all`. Existing settings win. Waiting orders are saved for inspection,
+not replayed. A sudden drop in friends is logged with a restore command; nothing
+is restored automatically. Backups are on the same machine, not off-site.

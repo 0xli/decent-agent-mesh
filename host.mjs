@@ -47,6 +47,7 @@
 //
 // No packet, packet ID or friend rule changes here: each identity keeps its own
 // keypair and auto-accepts only its own allow.txt.
+import { checkStartupLock } from "./backup.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -112,10 +113,11 @@ function hold(rec, why, ms) {
   rec.state = "blocked"; rec.error = why; rec.retryAt = Date.now() + ms;
 }
 
-function launch(rec, entry) {
+async function launch(rec, entry) {
   const home = realHome(resolve(HOST, entry.home));
   mkdirSync(home, { recursive: true, mode: 0o700 });
   rec.home = home;
+  await checkStartupLock(home);
   // The same identity must never run twice in this process: same folder, or the same keypair in two folders.
   for (const o of recs.values()) {
     if (o === rec || !o.node) continue;
@@ -195,7 +197,8 @@ function reconcile() {
     if (e.enabled === false) { if (!rec.node && !rec.busy && rec.state !== "stopped") { rec.state = "stopped"; rec.error = null; } continue; }
     if (rec.node || rec.busy) continue;
     if ((rec.state === "failed" || rec.state === "blocked") && Date.now() < rec.retryAt) continue;
-    try { launch(rec, e); } catch (err) { hold(rec, `cannot start: ${err?.message ?? err}`, 30_000); }
+    rec.busy = true;
+    launch(rec, e).catch(err => hold(rec, `cannot start: ${err?.message ?? err}`, 30_000)).finally(() => { rec.busy = false; });
   }
   writeHostStatus();
 }

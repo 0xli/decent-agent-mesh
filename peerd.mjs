@@ -42,6 +42,7 @@ import { join } from "node:path";
 import { createNode, homeHolder } from "./node.mjs";
 import { pinOutboxStart } from "./outbox.mjs";
 import { checkKeyFile } from "./keyfile.mjs";
+import { checkStartupLock } from "./backup.mjs";
 
 const HOME = process.env.DECENT_PEER_HOME || join(homedir(), ".decent-peer");
 mkdirSync(HOME, { recursive: true, mode: 0o700 });
@@ -57,6 +58,7 @@ const log = (m) => console.log(`[${now()}] ${m}`);
 // that keeps no pid file (an older agent-mesh, or one run from another folder), which shows only as
 // a fresh heartbeat in status.json (rewritten every 30 s).
 const PIDF = P("peerd.pid");
+try { await checkStartupLock(HOME); } catch (e) { console.error(`not started: ${e.message}`); process.exit(1); }
 {
   const holder = homeHolder(HOME);
   if (holder) { console.error(`${holder}; not starting a second one`); process.exit(3); }
