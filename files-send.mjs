@@ -322,11 +322,8 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
   const envelope = inlineEnvelope(name, data);
   const overHard = Buffer.byteLength(envelope) > MAIL_HARD_MAX ||
     wrappedInlineBytes(envelope, native ? "x".repeat(32) : deliveryId) > 16 * 1024 * 1024;
-  if (native && !overHard && data.length > PHONE_LIVE_PROVEN) {
-    base.note = phoneSizeNote(data.length);
-    if (state.phoneNote !== base.note) log(`SEND-FILE ${id}: ${name}: ${base.note}`);
-    state.phoneNote = base.note;
-  } else delete state.phoneNote;
+  const previousPhoneNote = state.phoneNote;
+  delete state.phoneNote;
   const online = f.status === "online";
   // The outbox runs a waiting job at once only when the friend comes online after this attempt
   // found it offline; a friend that is online and still refuses is retried with the usual back-off.
@@ -374,6 +371,11 @@ async function attempt({ peer, cmd, job, to, hasExpress, home, cfg, log, progres
   }
   if (!state.transferOnly && (live || (hasExpress && !overHard && !state.overLimit))) {
     const way = live ? "live" : "mail-server";
+    if (native && data.length > PHONE_LIVE_PROVEN && typeof peer.sendInlineFile === "function") {
+      base.note = phoneSizeNote(data.length);
+      if (previousPhoneNote !== base.note) log(`SEND-FILE ${id}: ${name}: ${base.note}`);
+      state.phoneNote = base.note;
+    }
     const unsent = mayLeave(job);
     step(way, envelope.length);
     try {
